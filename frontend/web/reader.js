@@ -12,6 +12,7 @@ const defaults = {
   theme: "system",
   comparison: "swipe",
   sort: "recent",
+  offlineOnly: false,
 };
 let prefs = { ...defaults };
 try {
@@ -333,9 +334,13 @@ function card(b) {
   );
 }
 function shelf() {
-  const books = catalog.books.filter((b) =>
-    b.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
-  );
+  const offlineOnly = offline && prefs.offlineOnly;
+  const term = query.toLocaleLowerCase();
+  const books = catalog.books.filter(book => book.title.toLocaleLowerCase().includes(term) &&
+    (!offlineOnly || book.chapters.some(chapter => {
+      const copy = offline.progress(chapter.id);
+      return copy?.saved > 0 && copy.saved === copy.total;
+    })));
   books.sort((a, b) =>
     prefs.sort === "title"
       ? a.title.localeCompare(b.title)
@@ -343,6 +348,9 @@ function shelf() {
         ? b.added - a.added
         : (b.last_read || b.added) - (a.last_read || a.added),
   );
+  if (offlineOnly && !books.length)
+    return '<p class="meta shelf-empty">' + (query ? 'No downloaded manga match your search.' :
+      'No downloaded manga yet. Open a manga and choose Save offline on a chapter.') + '</p>';
   return books.map(card).join("") || '<p class="meta">No matching manga.</p>';
 }
 function library() {
@@ -374,10 +382,13 @@ function library() {
   return (
     header(false) +
     '<main class="wrap"><h1>Your library</h1>' +
-    hero +
-    '<div class="tools"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
+    (offline && prefs.offlineOnly ? "" : hero) +
+    '<div class="tools"><div class="library-search"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
     esc(query) +
     '">' +
+    (offline ? '<button type="button" class="offline-filter" data-action="filter-offline" aria-pressed="' +
+      Boolean(prefs.offlineOnly) + '">' + icon(prefs.offlineOnly ? "check" : "download") + 'Downloaded</button>' : '') +
+    '</div>' +
     choicesField(
       "sort",
       [
@@ -1280,6 +1291,13 @@ async function act(action, pageId) {
       '<button class="primary">Apply and translate</button></form>');
     return;
   }
+  if (action === "filter-offline") {
+    prefs.offlineOnly = !prefs.offlineOnly;
+    save();
+    render();
+    root.querySelector(".offline-filter")?.focus({preventScroll: true});
+    return;
+  }
   if (action === "offline-library") return offline?.list();
   if (action === "save-offline") {
     const {book} = current();
@@ -1894,7 +1912,7 @@ const nativeConnection = window.Capacitor?.isPluginAvailable?.("ReaderConnection
 const nativeUploads = window.Capacitor?.isPluginAvailable?.("ReaderUploads") ? window.Capacitor.Plugins.ReaderUploads : null;
 const offlineModule = nativeConnection ? await import("./offline.js") : null;
 const offlineKey = "tralens-offline-account";
-let offline, offlineUser;
+let offline, offlineUser, shelfFrame;
 function bindDownloads(user) {
   if (!offlineModule) return;
   if (user) localStorage.setItem(offlineKey, user);
@@ -1904,7 +1922,14 @@ function bindDownloads(user) {
   offlineUser = user;
   offline = user ? offlineModule.downloads(user, {
     escape: esc, notify: toast, direction: () => prefs.direction,
-    progressChanged(id) {
+    progressChanged(id, availabilityChanged) {
+      if (availabilityChanged && prefs.offlineOnly && $("#shelf") && !shelfFrame) {
+        shelfFrame = requestAnimationFrame(() => {
+          shelfFrame = 0;
+          const grid = $("#shelf");
+          if (grid && prefs.offlineOnly) grid.innerHTML = shelf();
+        });
+      }
       const button = root.querySelector('[data-action="save-offline"][data-id="' + CSS.escape(id) + '"]');
       if (button && offline) button.innerHTML = offlineButtonContent(id);
     },
