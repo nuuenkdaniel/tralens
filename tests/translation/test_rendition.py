@@ -336,6 +336,21 @@ class SingleRendition(unittest.TestCase):
         self.assertFalse(rendition.reply_to_offer(reply.selected.text,2,[unit(1,offer.selected.text,'b'),reply]))
         self.assertFalse(rendition.reply_to_offer(reply.selected.text,2,[offer,*[unit(i,'そう') for i in range(4,8)],reply]))
 
+    def test_trailing_pause_stays_inside_quoted_speech(self):
+        for source, target, expected in [
+            ('「待って…」', '“Wait.”', '“Wait…”'),
+            ('等等…', '"Wait..."', '"Wait…"'),
+            ('기다려…', '“Wait!”', '“Wait!”'),
+            ('等等…', '“Wait?”', '“Wait?”'),
+            ('「待って」…', '“Wait”', '“Wait”…'),
+            ('行く…', "I'm goin'", "I'm goin'…"),
+            ('「待って！」', '“Wait!”', '“Wait!”'),
+        ]:
+            with self.subTest(source=source, target=target):
+                actual = rendition.printed_cadence(source, target)
+                self.assertEqual(actual, expected)
+                self.assertEqual(rendition.printed_cadence(source, actual), expected)
+
     def test_two_clauses_do_not_acquire_two_hedges(self):
         from tralens.translation.rendition import printed_cadence
         target = 'It might be too late. Everyone probably hates me.'
