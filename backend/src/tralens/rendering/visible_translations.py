@@ -238,8 +238,9 @@ def outlined_color_plate(crop, source, protected):
     # Neighboring bright strokes must not serve as samples, even where only the
     # current source is allowed to commit pixels to the page.
     inference = p.dilate(candidates[labels] | rim,4)
-    plate = cv2.inpaint(crop,inference.astype(np.uint8)*255,3,cv2.INPAINT_TELEA)
-    return plate,commit,'outlined_color_inpaint'
+    from .aggressive import cheap
+    plate, method = cheap(crop, inference, protected)
+    return plate, commit, 'outlined_color_' + method
 
 
 def preserve_crossing_rules(crop, plate, erase, paper):

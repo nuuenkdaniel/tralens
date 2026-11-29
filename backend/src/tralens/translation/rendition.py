@@ -1566,8 +1566,22 @@ def printed_cadence(source, target, *, unit=None):
     emphasis = re.fullmatch(r'(\*{1,2})([^*\n]+)\1', target)
     if emphasis and '*' not in source and '＊' not in source and re.search(r'[A-Za-z]', emphasis[2]):
         target = emphasis[2].strip()
-    if source.rstrip().endswith(('…','...')):
-        target = re.sub(r'[.。…]+$', '',target).rstrip() + '…' if target[-1] not in '?!' else target
+    closing_quotes = "」』”’\"'"
+    source_speech = source.rstrip().rstrip(closing_quotes).rstrip()
+    if source_speech.endswith(('…', '...')):
+        # Keep the pause inside quoted speech. An unpaired apostrophe can
+        # belong to the word itself (e.g. "goin'").
+        end = len(target)
+        pairs = {'”': '“', '’': '‘', '"': '"', "'": "'", '」': '「', '』': '『'}
+        after_quote = source_speech.rstrip('.…').rstrip().endswith(tuple(pairs))
+        while not after_quote and end and target[end-1] in pairs:
+            opener = pairs[target[end-1]]
+            if not re.search(r'(?<!\w)' + re.escape(opener) + r'(?=\S)', target[:end-1]):
+                break
+            end -= 1
+        speech = target[:end].rstrip()
+        if speech and speech[-1] not in '?!？！':
+            target = speech.rstrip('.。…').rstrip() + '…' + target[end:]
     clauses = re.split(r'かも[、,]',source)
     if (len(clauses)==2 and re.search(r'た[。…]*$',clauses[1])
             and not re.search(r'かも|たぶん|多分|おそらく|だろう|でしょう|らしい|よう|そう|思',clauses[1])):

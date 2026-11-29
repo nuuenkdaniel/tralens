@@ -25,6 +25,24 @@ class FinalReconstruction(unittest.TestCase):
         self.font=synthetic_font();self.coverage=n.font_coverage(self.font)
         self.style={'min_size':16,'max_size':26,'outline':0}
 
+    def test_outlined_effect_recovers_dark_flat_and_shaded_art(self):
+        from tralens.rendering.visible_translations import outlined_color_plate
+
+        y, x = np.indices((80, 100))
+        source = (y > 22) & (y < 54) & (x > 27) & (x < 60)
+        protected = (x == 36) & source
+        for background in (np.full_like(x, 52), 20 + x // 2 + y // 3):
+            clean = np.stack([background, background + 8, background + 18], axis=-1).astype(np.uint8)
+            crop = clean.copy()
+            crop[30:46, 37:49] = 238
+            crop[33:43, 40:46] = [223, 45, 63]
+            plate, commit, _ = outlined_color_plate(crop, source, np.zeros_like(source))
+            self.assertTrue(commit[30:46, 37:49].all())
+            error = np.abs(plate[commit].astype(int) - clean[commit])
+            self.assertLessEqual(error.max(), 1)
+            _, limited, _ = outlined_color_plate(crop, source, protected)
+            self.assertFalse((limited & protected).any())
+
     def test_gradient_fill_requires_consistent_surrounding_color(self):
         y, x = np.indices((40, 80))
         clean = np.stack((80+x, 100+y, 180-x), axis=-1).astype(np.uint8)
