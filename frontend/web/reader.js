@@ -503,7 +503,7 @@ function preferences() {
       : "") +
     "</section>" +
     '<section class="panel fields"><h2>Reading</h2>' +
-    readingFields.map(field).join("") +
+    readingFields.map(setting => field(setting)).join("") +
     field([
       "theme",
       "Appearance",
@@ -1198,7 +1198,7 @@ function menu(kind) {
     return modal(
       "Reader settings",
       '<div class="fields">' +
-        readingFields.map(field).join("") +
+        readingFields.map(setting => field(setting)).join("") +
         field([
           "comparison",
           "Compare pages",
