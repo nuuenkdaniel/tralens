@@ -86,6 +86,18 @@ class FontFaces(unittest.TestCase):
         for text in ('Missing 字','Bad\tcontrol','Bad\u202etext'):
             with self.assertRaises(ValueError):faces.resolve({'binding':{'text':text}})
 
+    def test_display_substitutes_only_missing_symbols_and_keeps_bound_text(self):
+        faces = f.ApprovedFaces(self.manifest, 'latin')
+        row = {'binding': {'text': '✹ Try こ!'}}
+        font = faces.resolve_display(row)
+        self.assertEqual(row['font_selection']['selected_id'], 'cjk')
+        self.assertEqual(row['font_selection']['display_text'], '* Try こ!')
+        self.assertEqual(row['binding']['text'], '✹ Try こ!')
+        n.validate_text(row['font_selection']['display_text'], font[1])
+        for text in ('Missing 字', 'Bad\u202etext'):
+            with self.assertRaises(ValueError):
+                faces.resolve_display({'binding': {'text': text}})
+
     def test_handwritten_columns_require_independent_tilts(self):
         def column(x, lean):
             return {'polygon': [[x, 0], [x+20, 0], [x+20+lean, 80], [x+lean, 80]]}

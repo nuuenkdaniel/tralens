@@ -638,7 +638,7 @@ function pageBanner(p) {
         esc(
           pending
             ? p.status === "queued"
-              ? "Waiting to translate…"
+              ? (error || "Waiting to translate…")
               : "Translating this page…"
             : error,
         ) +

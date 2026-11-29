@@ -18,4 +18,5 @@ fonts = [
     entry("comic-neue-bold-italic","shout","bold",comic/"ComicNeue-BoldItalic.otf",comic_license,"SIL OFL 1.1"),
     entry("comic-neue-regular","handwriting","regular",comic/"ComicNeue-Regular.otf",comic_license,"SIL OFL 1.1"),
 ]
-Path("/app/fonts.json").write_text(json.dumps({"schema_version":1,"default_font_id":"dejavu-sans","fonts":fonts})+"\n")
+Path("/app/fonts.json").write_text(json.dumps({"schema_version":1,"default_font_id":"dejavu-sans","fonts":fonts,
+    "fallbacks":{face["id"]: ["dejavu-sans"] for face in fonts if face["id"] != "dejavu-sans"}})+"\n")

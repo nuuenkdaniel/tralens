@@ -1,6 +1,7 @@
 """Explicit collection faces and whole-target fallback; never system font lookup."""
 import math
 import struct
+import unicodedata
 
 from . import natural as n
 
@@ -75,6 +76,10 @@ def handwritten_columns(detections):
             and max(widths) <= 2 * min(widths))
 
 
+class MissingGlyphs(ValueError):
+    pass
+
+
 class ApprovedFaces:
     """Use the requested face unless it lacks glyphs; fallback order is explicit."""
     def __init__(self, manifest, requested_id):
@@ -105,9 +110,47 @@ class ApprovedFaces:
                 if all(ord(c) in font[1] for c in text if c!='\n'):
                     n.validate_text(text,font[1])
                     self.cache[key]=identity;break
-            n.require(key in self.cache,'missing glyph coverage in requested and explicit fallback faces')
+            if key not in self.cache:
+                raise MissingGlyphs('missing glyph coverage in requested and explicit fallback faces')
         identity=self.cache[key];font=self.fonts[identity]
         row['font_selection']={'requested_id':self.requested,'selected_id':identity,
             'reason':'requested_complete_coverage' if identity==self.requested else role+'_face' if identity in preferred else 'explicit_fallback_complete_coverage',
             'font_sha256':n.digest(font[0]),'exact_target_preserved':True}
         return font
+
+    def resolve_display(self, row):
+        """Preserve the bound transcript when a decorative symbol needs a print substitute."""
+        try:
+            return self.resolve(row)
+        except MissingGlyphs:
+            text = row['binding']['text']
+            if not any(c.isalnum() for c in text):
+                raise
+            best = None
+            for identity in self.role_faces.get(row.get('lettering_role'), []) + self.ids:
+                font = self.fonts[identity]
+                if isinstance(font, n.ResourceLimit):
+                    continue
+                unsupported = {c for c in text if c != '\n' and ord(c) not in font[1]}
+                if not unsupported or any(not unicodedata.category(c).startswith('S') for c in unsupported):
+                    continue
+                substitutions = {}
+                for c in unsupported:
+                    name = unicodedata.name(c, '')
+                    fallback = '*' if any(s in name for s in ('STAR', 'ASTERISK', 'FLORET')) else '?'
+                    substitutions[c] = fallback
+                label = ''.join(substitutions.get(c, c) for c in text)
+                if not all(c == '\n' or ord(c) in font[1] for c in label):
+                    continue
+                score = sum(c in unsupported for c in text)
+                if best is None or score < best[0]:
+                    best = score, identity, label, substitutions
+            if best is None:
+                raise
+            _, identity, label, substitutions = best
+            font = self.fonts[identity]
+            n.validate_text(label, font[1])
+            row['font_selection'] = dict(requested_id=self.requested, selected_id=identity,
+                reason='symbol_substitution', font_sha256=n.digest(font[0]), exact_target_preserved=False,
+                display_text=label, substitutions=substitutions)
+            return font

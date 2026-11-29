@@ -331,7 +331,9 @@ class App:
             if self.recovery_blocked:
                 raise RequestError('Unresolved worker ownership prevents another isolated job; inspect worker recovery records.',409)
             if tree_bytes(self.root)>=self.config.root_storage_bytes-self.config.job_storage_bytes:
-                raise RequestError('Retained job storage is full. Archive old evidence before starting another run.',409)
+                raise RequestError('Translation is waiting for storage. Increase TRALENS_STORAGE_GIB or archive old job evidence.', 507)
+            from .import_pages import require_space
+            require_space(self.root, self.config.job_storage_bytes)
         if settings['reconstruction_policy']=='sdxl':
             from ..rendering.reconstruction import configuration
             if self.config.sdxl_config is None:

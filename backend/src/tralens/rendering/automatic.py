@@ -1343,7 +1343,7 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
         try:
             composite, text, patch_layer, fallback_text, display_mask, display_tiles, display_summary = visible_translations.display(
                 rgb, raw, units, report['units'], clean, native_text, native_composite, *faces.primary, style,
-                font_resolver=faces.resolve,
+                font_resolver=faces.resolve_display,
                 max_displays=max(0,min(visible_translations.MAX_ATTEMPTS,(MAX_ARTIFACTS-24-14*len(plans))//3)),native_erase=erase_union,
                 protect_artwork=removal_policy=='aggressive',
                 replace_all=removal_policy=='aggressive' and confidence_settings is None, cleanup_artifacts=recovery_artifacts)

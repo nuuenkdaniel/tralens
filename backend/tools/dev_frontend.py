@@ -35,6 +35,8 @@ def main(argv=None, *, reader=False):
     parser.add_argument('--host', default='127.0.0.1',
                         help='IPv4 bind address; use 0.0.0.0 only on trusted networks (no user authentication)')
     parser.add_argument('--port', type=int, default=os.environ.get('TRALENS_PORT', '7871') if reader else 7860)
+    parser.add_argument('--storage-gib', type=int, default=os.environ.get('TRALENS_STORAGE_GIB', '64' if reader else '8'),
+                        help='library and retained job storage budget in GiB, including the 2 GiB job reserve')
     parser.add_argument('--output-root', type=Path, default=BACKEND.parent/'test-results'/('web-reader' if reader else 'dev-frontend'))
     parser.add_argument('--model-root', type=Path, default=Path.home()/'.cache/tralens/paddle-v6-models',
                         help='existing v6 medium exports (default: ~/.cache/tralens/paddle-v6-models); never downloaded')
@@ -61,6 +63,8 @@ def main(argv=None, *, reader=False):
                             default=os.environ.get('TRALENS_FRONTIER_PROVIDER', 'chatgpt'))
         parser.add_argument('--check-assets', action='store_true', help='Validate model exports and the selected font before serving')
     args = parser.parse_args(argv)
+    if args.storage_gib <= 2:
+        parser.error('--storage-gib must exceed the 2 GiB job reserve')
     reader_options = {}
     provider = 'chatgpt' if args.host == '127.0.0.1' else 'disabled'
     if reader:
@@ -114,7 +118,7 @@ def main(argv=None, *, reader=False):
     from tralens.devui.server import App, Config, create_server
     if reader:
         from tralens.devui.reader_server import create_reader_server as create_server
-    app = App(Config(root=args.output_root, model_root=args.model_root.expanduser().absolute(),
+    app = App(Config(root=args.output_root, root_storage_bytes=args.storage_gib * 1024**3, model_root=args.model_root.expanduser().absolute(),
         device=args.device, fonts=args.fonts.expanduser().absolute() if args.fonts else None,
         font_id=args.font_id, model=args.model, profile=args.profile, endpoint=endpoint,
         manga_reread_model=args.manga_reread_model.expanduser().absolute() if args.manga_reread_model else None,
