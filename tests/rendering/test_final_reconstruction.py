@@ -43,6 +43,48 @@ class FinalReconstruction(unittest.TestCase):
             _, limited, _ = outlined_color_plate(crop, source, protected)
             self.assertFalse((limited & protected).any())
 
+    def test_short_gap_uses_matching_neighbors_and_respects_junctions(self):
+        mask = np.zeros((35, 45), bool)
+        mask[17, 22] = True
+        for conflicting, blocked, expected in ((False, False, 80), (True, False, 115), (False, True, 115)):
+            art = np.full((*mask.shape, 3), 80, np.uint8)
+            art[mask] = 0
+            if conflicting:
+                art[17, :22] = art[17, 23:] = 180
+            protected = mask.copy() if blocked else np.zeros_like(mask)
+            candidate = art.copy()
+            candidate[mask] = 115
+            aggressive.restore_thin_gaps(art, mask, protected, candidate)
+            np.testing.assert_array_equal(candidate[~mask], art[~mask])
+            self.assertTrue((candidate[mask] == expected).all())
+
+    def test_soft_shadow_keeps_part_of_the_classical_estimate(self):
+        art = np.full((35, 45, 3), 210, np.uint8)
+        art[15, 23] = 175  # An off-axis shadow near a narrow gap.
+        mask = np.zeros(art.shape[:2], bool)
+        mask[17, 22] = True
+        art[mask] = 10
+        candidate = art.copy()
+        candidate[mask] = 186
+        aggressive.restore_thin_gaps(art, mask, np.zeros_like(mask), candidate)
+        self.assertTrue((candidate[mask] == 198).all())
+
+    def test_single_inscription_dilation_preserves_adjacent_sign_frame(self):
+        from tralens.rendering import preparation, source_support
+        image = np.full((80, 100, 3), 255, np.uint8)
+        own = np.zeros(image.shape[:2], bool)
+        own[12:60, 23:72] = True
+        image[10:65, 24:26] = 25  # A frame entering the detector polygon.
+        image[28:39, 28:31] = 10
+        blocked = np.zeros_like(own)
+        blocked[32,30] = True
+        core, border = source_support.isolated_printed_strokes(image, own, blocked)
+        self.assertTrue(core[32,29])
+        self.assertFalse(core[32,30])
+        for pad in (2,3):
+            mask = preparation.dilate(core, pad) & ~border & ~blocked
+            self.assertFalse(mask[:,24:26].any())
+
     def test_gradient_fill_requires_consistent_surrounding_color(self):
         y, x = np.indices((40, 80))
         clean = np.stack((80+x, 100+y, 180-x), axis=-1).astype(np.uint8)

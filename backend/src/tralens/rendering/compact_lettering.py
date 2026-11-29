@@ -45,7 +45,21 @@ def fit(text, font_data, bounds, blocked, style, clean):
     paper = np.median(clean[top:bottom,left:right].reshape(-1,3),axis=0)
     distance = np.abs(clean.astype(np.int16)-paper.astype(np.int16)).max(2)
     flat = np.mean(distance[top:bottom,left:right] < 22) > .6
-    edges = cv2.integral((distance > 40).astype(np.uint8)) if flat else None
+    edges = None
+    spill_cost = 60
+    if flat:
+        outside = distance > 40
+        if style.get('connected_balloon') and paper.min() >= 245:
+            # A white gutter across an illustration is a different surface.
+            # Score spill against the connected paper underneath the source.
+            _, sheets = cv2.connectedComponents(np.uint8(~outside), connectivity=4)
+            hits = np.bincount(sheets[top:bottom, left:right].ravel())
+            hits[0] = 0
+            owner = hits.argmax()
+            if hits[owner] > .65 * (right-left) * (bottom-top):
+                outside = sheets != owner
+                spill_cost = 16
+        edges = cv2.integral(np.uint8(outside))
     floor = style.get('readability_floor', 8)
     target = max(floor, 12, style['min_size'])
     best = None
@@ -90,7 +104,7 @@ def fit(text, font_data, bounds, blocked, style, clean):
             costs = ((xs+tw/2-cx)**2 + (ys+th/2-cy)**2 + spill_x**2 + spill_y**2)/target**2
             if edges is not None:
                 contrast = edges[ys+th,xs+tw]-edges[ys,xs+tw]-edges[ys+th,xs]+edges[ys,xs]
-                costs += 60*contrast/(tw*th)
+                costs += spill_cost*contrast/(tw*th)
             idx = costs.argmin()
             breaks = sum(a and b and a[-1].isalnum() and b[0].isalnum()
                          for a,b in zip(lines,lines[1:]) if a and b)
@@ -135,9 +149,21 @@ def letters(clean, bounds, blocked, text, font_data, style):
         # detailed artwork needs contrast in the spaces between words as well.
         low,high = np.percentile(surface,(10,90))
         if high - low > 100:
-            backing = (255,255,255,225) if light else (0,0,0,225)
-            draw.rounded_rectangle((0,0,w-1,h-1),radius=options['stroke_width']*2,fill=backing)
-            proof['contrast_backing'] = True
+            # On a mostly white balloon, a short caption can spill onto
+            # smooth painted art. Its white glyph stroke already supplies
+            # contrast there, without painting a rectangle across the rim.
+            white = surface.min(axis=2) >= 245
+            outline_suffices = False
+            if light and len(text) <= 64 and white.mean() >= 2/3:
+                gray = cv2.cvtColor(surface, cv2.COLOR_RGB2GRAY)
+                outside = ~white
+                detail = np.abs(cv2.Laplacian(gray, cv2.CV_16S))
+                outline_suffices = (outside.any() and np.mean(gray[outside] < 75) < .05
+                                    and np.mean(detail[outside] > 30) < .18)
+            if not outline_suffices:
+                backing = (255,255,255,225) if light else (0,0,0,225)
+                draw.rounded_rectangle((0,0,w-1,h-1),radius=options['stroke_width']*2,fill=backing)
+                proof['contrast_backing'] = True
     draw.multiline_text(origin,shaped,fill=ink,stroke_fill=outline,**options)
     layer = Image.new('RGBA',(clean.shape[1],clean.shape[0]))
     layer.paste(tile,xy)

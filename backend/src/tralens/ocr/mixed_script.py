@@ -29,6 +29,76 @@ def reread_lettering(image, boxes, language, settings):
         recover_caption_ends(image, boxes, reader)
     elif language == "ko":
         recover_vertical_hanja(image, boxes, reader)
+        recover_isolated_hanja(image, boxes, reader)
+
+
+def isolated_ink(image, box):
+    """Deskew a compact mark and discard rule lines touching the crop boundary."""
+    points = np.asarray(box.paddle_poly, dtype=np.float32)
+    if points.shape != (4, 2) or not cv2.isContourConvex(points):
+        return None
+    width, height = (round(float(np.linalg.norm(points[i+1] - points[i]))) for i in (0, 1))
+    if not (20 <= min(width, height) <= max(width, height) <= 220 and .45 <= width/height <= 2):
+        return None
+    dest = np.float32([(0,0), (width-1,0), (width-1,height-1), (0,height-1)])
+    chip = cv2.warpPerspective(image, cv2.getPerspectiveTransform(points, dest), (width, height))
+    gray = cv2.cvtColor(chip, cv2.COLOR_BGR2GRAY)
+    if np.mean(gray >= 225) < .55:
+        return None
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray < 160))
+    x, y, w, h, area = stats.T
+    keep = (x > 0) & (y > 0) & (x+w < width) & (y+h < height) & (area > 3)
+    if keep.sum() < 2:
+        return None  # A single outlined icon can look identical to an ideograph.
+    ink = np.uint8(keep[labels]) * 255
+    x, y, w, h = cv2.boundingRect(ink)
+    if stats[keep, cv2.CC_STAT_HEIGHT].max() < .28*h:
+        return None  # Parallel rules alone also resemble a three-stroke numeral.
+    if not .45 <= w/h <= 1.8 or not .065 <= ink.sum()/(255*w*h) <= .50:
+        return None
+    glyph = 255 - ink[y:y+h, x:x+w]
+    glyph = cv2.copyMakeBorder(glyph, 6,6,6,6, cv2.BORDER_CONSTANT, value=255)
+    return cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
+
+
+def recover_isolated_hanja(image, boxes, reader):
+    """Retry a missing Korean label as a single Hanja cell at two aspect ratios."""
+    candidates = []
+    attempts = 0
+    for index, box in enumerate(boxes):
+        if attempts >= 8:
+            break
+        if box.text and (box.confidence >= .50 or not re.fullmatch(r'[0-9]', box.text)):
+            continue
+        glyph = isolated_ink(image, box)
+        if glyph is None:
+            continue
+        han = reader(PROFILES['v6_medium'][1])
+        if han is None:
+            return
+        attempts += 1
+        views = [cv2.resize(glyph, (width, 64)) for width in (46, 64)]
+        views.append(cv2.copyMakeBorder(views[-1], 6,6,6,6, cv2.BORDER_CONSTANT, value=(255,)*3))
+        readings = list(han.predict(views))
+        if len(readings) != len(views):
+            continue
+        text = readings[0]['rec_text']
+        confidence = min(float(r['rec_score']) for r in readings)
+        if (HAN.fullmatch(text) and confidence >= .93 and max(float(r['rec_score']) for r in readings) >= .99
+                and all(r['rec_text'] == text for r in readings)):
+            candidates.append((index, text, confidence))
+    # A printed digit can also look like a radical. Override a weak numeric
+    # reading only when an independently recovered empty label agrees.
+    corroborated = {text for index, text, _ in candidates if not boxes[index].text}
+    for index, text, confidence in candidates:
+        old = boxes[index]
+        if old.text and text not in corroborated:
+            continue
+        recovered = Text_Box(old.box_id, confidence, old.paddle_poly, text)
+        recovered.ocr_metadata.update({k:v for k,v in old.ocr_metadata.items() if k != 'candidates'})
+        recovered.ocr_metadata['isolated_hanja'] = dict(previous_text=old.text, previous_confidence=old.confidence,
+                                                      model=PROFILES['v6_medium'][1])
+        boxes[index] = recovered
 
 
 def recover_caption_initials(image, boxes, reader):

@@ -197,16 +197,15 @@ def saved_requests(preview, units):
     from ..ocr.chapter_language import LANGUAGES
     language = preview.get('settings', {}).get('source_language', 'ja')
     style = Style(source_language=LANGUAGES[language])
-    if policy == 'isolated':
-        if language == 'ja':
-            return {}
+    selected = {}
+    if language != 'ja':
         from . import coverage
-        requests = {}
         for unit, record in zip(units, preview['units'], strict=True):
             if record.get('input_kind') == coverage.KIND:
                 unit = coverage.derive(unit, record['coverage'].get('reread_selected_revision'))
-            requests[unit.unit_id] = TranslationRequest((unit,), (unit.unit_id,), style=style)
-        return requests
+            selected[unit.unit_id] = TranslationRequest((unit,), (unit.unit_id,), style=style)
+    if policy == 'isolated':
+        return selected
     from .runtime import GENERALIST,TRANSLATEGEMMA,validate_model_profile
     profile=TRANSLATEGEMMA if policy=='sound-effects' else GENERALIST
     validate_policy(policy,profile)
@@ -218,7 +217,6 @@ def saved_requests(preview, units):
     if scope not in ('all_targets', 'explicit_candidates'):
         raise ValueError('unknown saved context selection scope')
     planned = page_plan(units, preview['units'], preview['ocr']['batches'][0],policy,style=style)
-    selected = {}
     for record in preview['units']:
         identity=record['unit']['unit_id']
         if identity not in planned:

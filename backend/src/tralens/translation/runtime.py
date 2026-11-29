@@ -403,7 +403,7 @@ class PreviewTranslator:
             if 'context_crop' in rendition_evidence or 'toolbar_crop' in rendition_evidence:
                 metadata['reduced_capabilities'] = [v for v in metadata['reduced_capabilities'] if v != 'no_context_or_images']
                 metadata['images_supplied'] = True
-            if 'korean_mixed_script_context' in rendition_evidence:
+            elif 'korean_mixed_script_context' in rendition_evidence or 'gloss_context' in rendition_evidence:
                 metadata['reduced_capabilities'] = [v for v in metadata['reduced_capabilities'] if v != 'no_context_or_images']
                 metadata['images_supplied'] = False
             return TranslationResult(request.revision, status, provider=type(self.runtime).__name__,
@@ -495,7 +495,11 @@ class PreviewTranslator:
                            'speaker wondering aloud, leaving the thought unfinished. The next balloon supplies '
                            'the question itself. Do not turn the hesitation into an exclamation of annoyance.')
                 guide += 'Copy technical literals such as URLs, acronyms, flags and pipe operators exactly. Leave out editorial asterisks. '
-                if nearby:
+                if 'だけは' in source and re.search(r'(?:なくて|したくない)[。！!…]*$', source):
+                    guide += ('The particle だけは puts contrastive stress on exactly what precedes it. '
+                              'Make the exception or minimum request audible in English; preserve a trailing '
+                              'connective. Do not invent attributes for the object. ')
+                elif nearby:
                     guide += 'Other page dialogue for context only: ' + json.dumps(nearby[:32], ensure_ascii=False) + '. '
                 if unit.selected.origin=='raw_main_reading' and 'printed_gloss' in unit.selected.evidence_json:
                     rows = strict_json(unit.selected.evidence_json)
@@ -903,8 +907,28 @@ class PreviewTranslator:
             retry_policy = None
             banner_term = None
             short_read = None
+            senses = ()
+            gloss_artwork = False
             if self.single_rendition and self.profile.specialist_chat and not fragment and not alternate and not printed_name and isinstance(text,str):
-                retry_policy = rendition.retry_policy(request.units[0].selected.text,text,request.style)
+                unit = request.units[0]
+                retry_policy = rendition.retry_policy(unit.selected.text,text,request.style)
+                if (retry_policy is None and self.page_context and request.mode == 'A'
+                        and request.style.target_language in ('English', 'en')):
+                    senses = rendition.dictionary_senses(unit.selected.text, text)
+                    if senses:
+                        members = set(unit.member_ids)
+                        context = dict.fromkeys(other.selected.text for other in self.terminology_units
+                            if other.page_json == unit.page_json and other.disposition != 'blocked'
+                            and members.isdisjoint(other.member_ids) and other.unit_id != unit.unit_id
+                            and unit.selected.text != other.selected.text and unit.selected.text in other.selected.text
+                            and len(other.selected.text) <= 120)
+                        if context:
+                            nearby = sorted(context, key=len)[:4]
+                            retry_policy = rendition.CONTEXT_GLOSS
+                            rendition_evidence['gloss_context'] = nearby
+                        elif self.context_crop and unit.selected.origin == 'raw_main_reading' and 'isolated_hanja' in unit.selected.evidence_json:
+                            gloss_artwork = True
+                            retry_policy = rendition.CONTEXT_GLOSS
                 if (retry_policy is None and request.style.source_language in ('Japanese','ja')
                         and request.style.target_language in ('English','en')):
                     unit = request.units[0]
@@ -945,7 +969,7 @@ class PreviewTranslator:
                 if remaining>1 and not cancelled():
                     try:
                         punctuation = ''
-                        if retry_policy in rendition.VISUAL_POLICIES:
+                        if gloss_artwork or retry_policy in rendition.VISUAL_POLICIES:
                             if retry_policy in (rendition.VISUAL_OWNER, rendition.VISUAL_TONE, rendition.VISUAL_REACTION, rendition.FACIAL_MOTION):
                                 png, bounds, punctuation = self.context_crop(request.units[0], panel=True)
                             else:
@@ -953,8 +977,10 @@ class PreviewTranslator:
                             rendition_evidence['context_crop'] = {'bounds':bounds, 'sha256':hashlib.sha256(png).hexdigest(),
                                 'adjacent_punctuation': punctuation}
                         retry_payload = rendition.payload(payload,retry_policy,request.units[0].selected.text,
-                            term=short_read or banner_term,punctuation=punctuation,scene=nearby)
-                        if retry_policy in rendition.VISUAL_POLICIES:
+                            term=short_read or banner_term,punctuation=punctuation,scene=nearby,choices=senses)
+                        if gloss_artwork:
+                            retry_payload['messages'][0]['content'] += ' The target is printed on the object at the center of this image. Choose the shortest of the equally fitting meanings for this small inscription.'
+                        if gloss_artwork or retry_policy in rendition.VISUAL_POLICIES:
                             retry_payload['messages'][0]['images'] = [base64.b64encode(png).decode('ascii')]
                         attempts+=1
                         candidate=self.runtime.generate(model=self.model,payload=retry_payload,timeout=remaining)
@@ -962,6 +988,8 @@ class PreviewTranslator:
                         failed=notify({'attempt':attempts,'status':'response','purpose':retry_policy,'response_json':raw})
                         if failed is not None:return failed
                         candidate=candidate.text if isinstance(candidate,Generation) else candidate
+                        if retry_policy == rendition.CONTEXT_GLOSS:
+                            candidate = strict_json(candidate)['sense']
                         if retry_policy == rendition.FACIAL_MOTION:
                             candidate = rendition.facial_lettering(strict_json(candidate))
                         if retry_policy == rendition.PRINTED_SPELLING:

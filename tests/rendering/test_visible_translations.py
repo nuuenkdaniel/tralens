@@ -89,6 +89,25 @@ class PlacementTests(unittest.TestCase):
             self.assertTrue(lines[-1][0].isalpha())
             self.assertGreater(len(lines[-1]), 1)
 
+    def test_short_balloon_spill_keeps_backing_only_over_busy_art(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering import compact_lettering
+
+        text = 'Wait right here.'
+        font = ImageFont.truetype(BytesIO(self.font), 17)
+        y, x = np.indices((60, 20))
+        for busy in (False, True):
+            art = np.full((90, 100, 3), 255, np.uint8)
+            art[10:70,10:30] = np.where((x+y)%2 == 0, 0, 254)[:, :, None] if busy else [90,140,80]
+            fit = ((10,10), (80,60), (2,0), 'Wait\nright\nhere.',
+                   dict(font=font, align='center', spacing=1, stroke_width=1),
+                   dict(lines=['Wait ', 'right ', 'here.'], size=17, original_text=text))
+            with patch.object(compact_lettering, 'fit', return_value=fit):
+                _, proof = compact_lettering.letters(art, (20,20,60,55), np.zeros(art.shape[:2],bool),
+                    text, self.font, dict(min_size=17,readability_floor=17))
+            self.assertEqual(proof.get('contrast_backing', False), busy)
+
     def test_dense_reader_caption_can_use_space_beyond_the_first_search_window(self):
         from tralens.rendering import compact_lettering
         blocked = np.ones((240,1200),bool)

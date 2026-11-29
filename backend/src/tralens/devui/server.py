@@ -179,6 +179,8 @@ def execute_job(config, job):
             if model == 'local' and config.model in ('translategemma:27b','translategemma:12b'):
                 # The Ollama request can include paging a cold model into GPU memory.
                 kwargs['timeout'] = min(300, config.job_seconds)
+                if config.profile == 'translategemma':
+                    kwargs['translation_context'] = 'sound-effects'
             from PIL import Image
             with Image.open(job['image']) as page:
                 page_width = page.width
