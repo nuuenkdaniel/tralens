@@ -2,7 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const root = $("#root"),
   sheet = $("#sheet");
 const defaults = {
-  translator: "local",
+  translator: null,
   paint: "auto",
   protection: "all",
   direction: "rtl",
@@ -146,6 +146,7 @@ async function api(path, body, reconnect = true, send = fetch) {
       location.reload();
       throw Error("The signed-in account changed.");
     }
+    if (fresh.chatgpt_connected && !fresh.chatgpt_models) fresh.chatgpt_models = config.chatgpt_models;
     config = fresh;
     return api(path, body, false, send);
   }
@@ -209,11 +210,15 @@ async function refresh(force = false) {
   }
   if (force || (uploadsChanged && route()[0] === "queue") || JSON.stringify(previous) !== JSON.stringify(data)) render();
 }
+function translationModel() {
+  const terra = "gpt-6.1-terra";
+  return prefs.translator ?? (config.chatgpt_connected && config.chatgpt_models?.includes(terra) ? terra : "local");
+}
 function settings() {
   const protect = prefs.protection === "protect";
   return {
     mode: "render",
-    translation_model: prefs.translator,
+    translation_model: translationModel(),
     reconstruction_policy: protect ? "classical" : prefs.paint,
     replacement_policy: protect ? "confidence-gated" : "all",
     removal_policy: protect ? "preserve" : "aggressive",
@@ -222,7 +227,7 @@ function settings() {
   };
 }
 function privacy() {
-  return prefs.translator === "local"
+  return translationModel() === "local"
     ? "Pages stay on your server. Text is sent to your configured Ollama service."
     : "Page images and detected text are sent to OpenAI through the account connected to your server.";
 }
@@ -437,10 +442,10 @@ const readingFields = [
     ],
   ],
 ];
-function field([key, label, choices]) {
+function field([key, label, choices], selected = prefs[key]) {
   return '<label class="field">' + esc(label) + '<select data-pref="' + key + '">' +
     choices.map(([value, text, unavailable]) =>
-      '<option value="' + esc(value) + '"' + (prefs[key] === value ? ' selected' : '') +
+      '<option value="' + esc(value) + '"' + (selected === value ? ' selected' : '') +
       (unavailable ? ' disabled' : '') + '>' + esc(text) +
       (unavailable ? ' · unavailable' : '') + '</option>'
     ).join('') + '</select></label>';
@@ -449,8 +454,8 @@ function field([key, label, choices]) {
 function preferences() {
   const translators = [
     ["local", "Local · " + config.model],
-    ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.1-terra", "GPT-6.1 Terra"],
+    ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.2-sol", "GPT-6.2 Sol"],
   ].filter(([id]) => id === "local" || !config.chatgpt_models || config.chatgpt_models.includes(id));
   return (
@@ -459,7 +464,7 @@ function preferences() {
     '<section class="panel fields"><h2>Server</h2><p>' + esc(location.origin) + '</p>' + btn("configure-server", "Change server", "", "server") + '</section>' +
     '<section class="panel fields"><h2>Account</h2><p>Signed in as <b>' + esc(config.username) + '</b></p>' + btn("owner-logout", "Sign out") + "</section>" +
     '<section class="panel fields"><h2>Translation</h2>' +
-    field(["translator", "Translation model", translators]) +
+    field(["translator", "Translation model", translators], translationModel()) +
     '<p class="hint">' +
     esc(privacy()) +
     "</p>" +
@@ -1125,7 +1130,7 @@ function drawAdd() {
       esc(privacy()) +
       '</p><div class="error" role="alert" id="import-error">' + esc(draft.fileError) + '</div><button class="primary" ' +
       (!draft.files.length || !config.render_enabled ? "disabled" : "") +
-      (prefs.translator === "local" ? ">Add &amp; translate</button>" : ">Add &amp; translate with ChatGPT</button>") +
+      (translationModel() === "local" ? ">Add &amp; translate</button>" : ">Add &amp; translate with ChatGPT</button>") +
       (!config.render_enabled
         ? '<p class="error">Rendering is unavailable. Start the backend with a font manifest.</p>'
         : "") +
@@ -1138,7 +1143,7 @@ function reorder(i, j) {
   drawAdd();
 }
 async function retry(book, page) {
-  if (prefs.translator !== "local" &&
+  if (translationModel() !== "local" &&
       !window.confirm("Translate again with ChatGPT? Tralens will send the selected pages and detected text to OpenAI and process the queue in the background.")) return;
   await api("library/retry", {
     book: book.id,
@@ -1371,7 +1376,7 @@ async function act(action, pageId) {
     await api("chatgpt/disconnect", {});
     config.chatgpt_connected = false;
     config.chatgpt_models = null;
-    prefs.translator = "local";
+    prefs.translator = null;
     save();
     render();
     toast("ChatGPT disconnected.");
@@ -1564,7 +1569,7 @@ document.addEventListener("change", async (e) => {
     if (el.dataset.pref === "translator" && el.value !== "local" && config.frontier_provider === "chatgpt" &&
         !(config.chatgpt_connected && config.chatgpt_models?.includes(el.value))) {
       const requested = el.value;
-      el.value = prefs.translator;
+      el.value = translationModel();
       if (config.chatgpt_connected) {
         let result;
         try { result = await api("chatgpt/models"); } catch (err) { toast(err.message); return; }
@@ -2115,9 +2120,16 @@ async function init() {
       prefs = {...defaults, ...JSON.parse(saved || "{}")};
       document.documentElement.dataset.theme = prefs.theme;
     } catch { prefs = {...defaults}; }
-    if (prefs.translator !== "local" && (config.chatgpt_connected === false ||
+    if (!prefs.translator && config.chatgpt_connected && !config.chatgpt_models) {
+      try {
+        const result = await api("chatgpt/models");
+        config.chatgpt_connected = result.state === "connected";
+        if (config.chatgpt_connected) config.chatgpt_models = result.models;
+      } catch { /* Local translation remains available when the catalog is unreachable. */ }
+    }
+    if (prefs.translator && prefs.translator !== "local" && (config.chatgpt_connected === false ||
         (config.chatgpt_models && !config.chatgpt_models.includes(prefs.translator)))) {
-      prefs.translator = "local";
+      prefs.translator = null;
       save();
       toast("Local translation is selected. Choose a GPT model in Settings to connect.");
     }
