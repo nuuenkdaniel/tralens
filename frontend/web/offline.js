@@ -109,7 +109,9 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
     const old = progress.get(id);
     if (old?.saved === saved && old.total === total && old.running === running) return;
     progress.set(id, {saved, total, running});
-    progressChanged(id);
+    const wasComplete = old?.saved > 0 && old.saved === old.total;
+    const isComplete = saved > 0 && saved === total;
+    progressChanged(id, wasComplete !== isComplete);
   }
   const button = (action, label) => '<button class="btn" data-local="' + action + '">' + label + '</button>';
   function releaseImage() {
@@ -326,7 +328,7 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
           await store.remove(id);
           ++reads;
           progress.delete(id);
-          if (!disposed) progressChanged(id);
+          if (!disposed) progressChanged(id, true);
         }
         feedback = "";
         await list();
