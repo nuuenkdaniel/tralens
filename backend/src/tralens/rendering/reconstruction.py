@@ -3,12 +3,14 @@
 No model search, acquisition, source-code imports, or deployment-rights inference.
 Predicted pixels are candidates, never a recovery of unknowable original artwork.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
@@ -172,9 +174,62 @@ class Budget:
     def available(self):return self.calls<self.maximum_calls and self.seconds<self.maximum_seconds
 
 
+class PageLamaWorker:
+    """One sequential ONNX session, created on the first learned repair."""
+    def __init__(self):
+        self.process = None
+        self.channel = None
+
+    def close(self):
+        if self.channel is not None:
+            self.channel.close()
+            self.channel = None
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+            self.process = None
+
+    def run(self, python, worker, device, env, directory, timeout):
+        deadline = time.monotonic() + timeout
+        try:
+            if self.process is None:
+                self.channel, child = socket.socketpair()
+                with child:
+                    entry = 'import runpy,sys; runpy.run_path(sys.argv[1])["serve"](int(sys.argv[2]),sys.argv[3])'
+                    self.process = subprocess.Popen(
+                        [python, '-c', entry, str(worker), str(child.fileno()), device],
+                        env=env, pass_fds=(child.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('LaMa deadline elapsed')
+            self.channel.settimeout(remaining)
+            self.channel.sendall(json.dumps(str(directory)).encode('ascii') + b'\n')
+            if self.channel.recv(1) != b'K':
+                if (directory/'binding-error.json').exists():
+                    raise BindingError('reconstruction worker rejected input binding')
+                detail = directory/'worker-error.txt'
+                raise RuntimeError(detail.read_text() if detail.exists() else 'LaMa worker exited before returning a result')
+        except TimeoutError as error:
+            self.close()
+            raise subprocess.TimeoutExpired(str(worker), timeout) from error
+        except BaseException:
+            self.close()
+            raise
+
+
+@contextmanager
+def page_backend(config):
+    worker = PageLamaWorker()
+    try:
+        yield LocalReconstruction(config, worker) if config else None
+    finally:
+        worker.close()
+
+
 class LocalReconstruction:
-    def __init__(self,config):
+    def __init__(self,config,worker=None):
         self.config=config
+        self.worker=worker
 
     def reconstruct(self,req,crop,inference,commit,protected,*,timeout=30):
         validate(req,crop,inference,commit,protected)
@@ -200,13 +255,20 @@ class LocalReconstruction:
             else:
                 env['CUDA_VISIBLE_DEVICES'] = ''
             start=time.monotonic()
-            entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]), *sys.argv[3:])'
-            result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory),*worker_args],env=env,
-                stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=min(req['limits']['seconds'],timeout),check=False)
-            if result.returncode:
-                if (directory/'binding-error.json').exists():
-                    raise BindingError('reconstruction worker rejected input binding')
-                raise RuntimeError(self.config['backend']+' worker failed (exit '+str(result.returncode)+'): '+result.stderr.decode(errors='replace')[-1500:])
+            limit = min(req['limits']['seconds'], timeout)
+            if self.worker is not None and self.config['backend'] == 'lama-onnx-512':
+                self.worker.run(self.config['python'], worker, self.config.get('device', 'cpu'), env, directory, limit)
+            else:
+                if self.worker is not None:
+                    # Let diffusion use the full GPU budget before starting SDXL.
+                    self.worker.close()
+                entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]), *sys.argv[3:])'
+                result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory),*worker_args],env=env,
+                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=limit,check=False)
+                if result.returncode:
+                    if (directory/'binding-error.json').exists():
+                        raise BindingError('reconstruction worker rejected input binding')
+                    raise RuntimeError(self.config['backend']+' worker failed (exit '+str(result.returncode)+'): '+result.stderr.decode(errors='replace')[-1500:])
             with Image.open(directory/'output.png') as image:
                 require(image.mode=='RGB' and image.size==(crop.shape[1],crop.shape[0]),'invalid worker output image')
                 output=np.asarray(image).copy()
@@ -309,7 +371,7 @@ def review_outline(router, req, result, crop, inference, commit, protected, budg
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         expanded = cv2.dilate(binary, kernel) != 0
         context = inference | (expanded & ~protected)
-    lama = LocalReconstruction(router.config['models']['lama'])
+    lama = LocalReconstruction(router.config['models']['lama'], router.worker)
     retry = request(req['source'], req['binding'], req['bounds'], crop, context, commit, protected,
                     attempt=req['attempt'], model=model_identity(lama.config))
     remaining = deadline - time.monotonic()
@@ -386,8 +448,8 @@ def region_backend(backend, crop, mask):
                 and spread >= 32 and edge_fraction < 0.10 and 'sdxl' in models):
             choice = 'sdxl'
     if choice == 'sdxl':
-        return LocalReconstruction({**models[choice], 'prefill': 'classical_context'})
-    return LocalReconstruction(models[choice]) if choice in models else None
+        return LocalReconstruction({**models[choice], 'prefill': 'classical_context'}, backend.worker)
+    return LocalReconstruction(models[choice], backend.worker) if choice in models else None
 
 
 # Existing callers may inject the LaMa worker by its original name.

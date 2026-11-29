@@ -1,9 +1,12 @@
 """Standalone installed-runtime entry point. No downloads and no upstream code."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import resource
+import signal
+import socket
 import sys
 import time
 
@@ -12,7 +15,9 @@ def inputs(directory):
     """Recheck decoded transport bytes before importing the native model parser."""
     import numpy as np
     from PIL import Image
-    sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+    source = str(Path(__file__).resolve().parents[2])
+    if source not in sys.path:
+        sys.path.insert(0, source)
     from tralens.rendering import reconstruction as rec
     try:
         doc=json.loads((directory/'request.json').read_bytes());config=doc['config'];req=doc['request']
@@ -64,24 +69,16 @@ def predict(session, rgb, mask):
     return np.clip(outputs[0][0].transpose(1,2,0)[:h,:w],0,255)
 
 
-def main(directory, device="cpu"):
+def set_limits(device):
     if device not in ('cpu', 'cuda'):
         raise ValueError('unsupported LaMa worker device')
     if device == 'cpu':
         resource.setrlimit(resource.RLIMIT_AS,(6*1024**3,6*1024**3))
-    seconds = 90 if device == 'cuda' else 30
-    resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds))
     resource.setrlimit(resource.RLIMIT_FSIZE,(8*1024**2,8*1024**2))
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-    import numpy as np
-    from PIL import Image
-    config,req,rgb,mask=inputs(directory)
-    if config.get('device', 'cpu') != device:
-        raise ValueError('LaMa worker device does not match the validated configuration')
-    import onnxruntime as ort
-    model=model_bytes(directory,config)
-    h,w=mask.shape
-    if rgb.shape!=(h,w,3) or not 0<max(h,w)<=512:raise ValueError('invalid native crop')
+
+
+def open_session(ort, model, req, device):
     options=ort.SessionOptions();options.intra_op_num_threads=req['limits']['threads'];options.inter_op_num_threads=1
     options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
     providers = ['CPUExecutionProvider']
@@ -90,11 +87,35 @@ def main(directory, device="cpu"):
             raise RuntimeError('CUDA LaMa requires onnxruntime-gpu in the configured Python runtime')
         providers = [('CUDAExecutionProvider', {'use_tf32': '0', 'cudnn_conv_algo_search': 'HEURISTIC',
                       'cudnn_conv_use_max_workspace': '0', 'gpu_mem_limit': str(req['limits']['gpu_arena_bytes'])})]
-    started=time.monotonic();session=ort.InferenceSession(model,sess_options=options,providers=providers)
+    session=ort.InferenceSession(model,sess_options=options,providers=providers)
     if device == 'cuda' and session.get_providers()[0] != 'CUDAExecutionProvider':
         raise RuntimeError('CUDA LaMa could not initialize the GPU provider')
     session.disable_fallback()
-    load=time.monotonic()-started;started=time.monotonic()
+    return session
+
+
+def run_region(directory, device, cache):
+    import numpy as np
+    from PIL import Image
+    config,req,rgb,mask=inputs(directory)
+    if config.get('device', 'cpu') != device:
+        raise ValueError('LaMa worker device does not match the validated configuration')
+    import onnxruntime as ort
+    model=model_bytes(directory,config)
+    key = (config, req['limits'])
+    reused = bool(cache)
+    load = 0.
+    if reused:
+        if cache['key'] != key:
+            raise ValueError('LaMa session configuration changed')
+        session = cache['session']
+    else:
+        started = time.monotonic()
+        session = open_session(ort, model, req, device)
+        load = time.monotonic() - started
+        cache.update(key=key, session=session)
+    del model
+    started = time.monotonic()
     prediction=predict(session,rgb,mask)
     # Reflect before padding so both predictions see the same native context.
     # Averaging also reduces directional streaks across monochrome screen tones.
@@ -107,6 +128,37 @@ def main(directory, device="cpu"):
     (directory/'result.json').write_text(json.dumps({'request_revision':req['revision'],
         'output_pixels_sha256':hashlib.sha256(str((result.dtype.str,result.shape)).encode()+result.tobytes()).hexdigest(),
         'model_sha256':config['sha256'],'backend':'lama-onnx-512','runtime':ort.__version__,
-        'providers':session.get_providers(),'load_seconds':load,'inference_seconds':elapsed,
+        'providers':session.get_providers(),'session_reused':reused,'load_seconds':load,'inference_seconds':elapsed,
         'views':views,'output_minimum':float(prediction.min()),'output_maximum':float(prediction.max()),
         'peak_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'pid':os.getpid()}))
+
+
+def main(directory, device="cpu"):
+    set_limits(device)
+    seconds = 90 if device == 'cuda' else 30
+    resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds))
+    run_region(directory, device, {})
+
+
+def serve(fd, device):
+    set_limits(device)
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    inherited_soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    seconds = 90 if device == 'cuda' else 30
+    cache = {}
+    with socket.socket(fileno=fd) as channel, channel.makefile('rb') as requests:
+        for line in requests:
+            directory = Path(json.loads(line))
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            limit = math.ceil(usage.ru_utime + usage.ru_stime) + seconds
+            for cap in (inherited_soft, hard):
+                if cap != resource.RLIM_INFINITY:
+                    limit = min(limit, cap)
+            resource.setrlimit(resource.RLIMIT_CPU, (limit, hard))
+            try:
+                run_region(directory, device, cache)
+            except Exception as error:
+                (directory/'worker-error.txt').write_text(str(error)[:1500])
+                channel.sendall(b'E')
+                return
+            channel.sendall(b'K')

@@ -1286,7 +1286,6 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
         report['alpha_integrity'] = {'validated_pixels': 0, 'actual_pixels': 0, 'disagreement_pixels': 0}
     recovery_artifacts = {}
     if removal_policy == 'aggressive':
-        backend=reconstruction.LocalReconstruction(reconstruction_spec) if reconstruction_spec else None
         if model_spec is not None and text_mask is None and text_mask_error is None:
             # Coverage-only pages may never enter the strict semantic route.
             # The explicitly configured evidence is also needed by recovery.
@@ -1303,28 +1302,29 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 repetitions = repeated_strokes.samples(rgb,raw,text_mask.raw,model_spec)
             except (ValueError,OSError,cv2.error) as error:
                 report['repeated_stroke_error'] = str(error)
-        try:
-            report['units'],clean,text,composite,erase_union,layout_union,recovery_artifacts,report['reconstruction_summary'] = aggressive.recover(
-                rgb,source,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,
-                backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
-                inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
-                    if reconstruction_policy == 'auto' else (),
-                probability=text_mask.raw if text_mask is not None else None,extents=extents)
-        except reconstruction.BindingError:
-            raise
-        except (ValueError,OSError,MemoryError,cv2.error) as error:
-            report['reconstruction_summary']={'policy':aggressive.POLICY,'status':'failed_primary_preserved',
-                'error':type(error).__name__+': '+str(error)[:2000],'model_config':reconstruction_spec}
-        from . import replacement
-        report['units'],clean,text,composite,erase_union,layout_union,final_artifacts,report['removal_summary'] = replacement.finish(
-            rgb,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,font_resolver=faces.resolve,repetitions=repetitions,
-            probability=text_mask.raw if text_mask is not None else None,source=source,backend=backend,
-            max_title_size=max_title_size, budget=reconstruction.Budget(maximum_calls=4,maximum_seconds=240 if reconstruction_policy in ("auto", "sdxl") else 40),extents=extents)
-        recovery_artifacts.update(final_artifacts)
-        from . import outlined_sound_cleanup
-        clean, text, joint_repairs = outlined_sound_cleanup.finish(rgb,clean,text,layout_union,erase_union,raw,units,
-            report['units'],source,backend,recovery_artifacts,faces.resolve,style,
-            force=visibility_policy=='always-show' and confidence_settings is None)
+        with reconstruction.page_backend(reconstruction_spec) as backend:
+            try:
+                report['units'],clean,text,composite,erase_union,layout_union,recovery_artifacts,report['reconstruction_summary'] = aggressive.recover(
+                    rgb,source,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,
+                    backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
+                    inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
+                        if reconstruction_policy == 'auto' else (),
+                    probability=text_mask.raw if text_mask is not None else None,extents=extents)
+            except reconstruction.BindingError:
+                raise
+            except (ValueError,OSError,MemoryError,cv2.error) as error:
+                report['reconstruction_summary']={'policy':aggressive.POLICY,'status':'failed_primary_preserved',
+                    'error':type(error).__name__+': '+str(error)[:2000],'model_config':reconstruction_spec}
+            from . import replacement
+            report['units'],clean,text,composite,erase_union,layout_union,final_artifacts,report['removal_summary'] = replacement.finish(
+                rgb,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,font_resolver=faces.resolve,repetitions=repetitions,
+                probability=text_mask.raw if text_mask is not None else None,source=source,backend=backend,
+                max_title_size=max_title_size, budget=reconstruction.Budget(maximum_calls=4,maximum_seconds=240 if reconstruction_policy in ("auto", "sdxl") else 40),extents=extents)
+            recovery_artifacts.update(final_artifacts)
+            from . import outlined_sound_cleanup
+            clean, text, joint_repairs = outlined_sound_cleanup.finish(rgb,clean,text,layout_union,erase_union,raw,units,
+                report['units'],source,backend,recovery_artifacts,faces.resolve,style,
+                force=visibility_policy=='always-show' and confidence_settings is None)
         if joint_repairs:
             report['outlined_sound_cleanup'] = joint_repairs
             composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')

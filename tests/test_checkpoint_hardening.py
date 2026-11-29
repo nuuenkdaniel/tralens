@@ -112,6 +112,56 @@ class Hardening(unittest.TestCase):
             self.assertEqual(settings[0], 'CUDAExecutionProvider')
             self.assertEqual(settings[1]['use_tf32'], '0')
 
+    def test_warm_lama_validates_each_crop_and_runs_both_views(self):
+        config = {'device': 'cpu', 'sha256': rec.MODEL_SHA256}
+        rgb = np.zeros((32, 40, 3), np.uint8)
+        mask = np.zeros(rgb.shape[:2], bool)
+        session = Mock()
+        session.get_providers.return_value = ['CPUExecutionProvider']
+        cache = {}
+        with patch.dict(sys.modules, {'onnxruntime': SimpleNamespace(__version__='test')}), \
+                patch.object(worker, 'inputs') as inputs, \
+                patch.object(worker, 'model_bytes', return_value=b'weights') as weights, \
+                patch.object(worker, 'open_session', return_value=session) as create, \
+                patch.object(worker, 'predict', side_effect=lambda _, img, mask: img.astype(np.float32)) as predict:
+            for i in range(2):
+                rgb.fill(i)
+                inputs.return_value = config, {'limits': {}, 'revision': str(i)}, rgb, mask
+                worker.run_region(self.root, 'cpu', cache)
+                meta = json.loads((self.root/'result.json').read_text())
+                self.assertEqual(meta['request_revision'], str(i))
+                self.assertEqual(meta['output_pixels_sha256'], rec.pixels_hash(rgb))
+                self.assertEqual(meta['session_reused'], bool(i))
+            weights.side_effect = ValueError('changed model')
+            with self.assertRaisesRegex(ValueError, 'changed model'):
+                worker.run_region(self.root, 'cpu', cache)
+        create.assert_called_once()
+        self.assertEqual(inputs.call_count, 3)
+        self.assertEqual(predict.call_count, 4)
+
+    def test_page_worker_reaps_on_timeout_and_restarts_for_next_crop(self):
+        script = self.root/'fake_worker.py'
+        script.write_text("import socket, time\ndef serve(fd, device):\n"
+                          "    with socket.socket(fileno=fd) as sock, sock.makefile('rb') as requests:\n"
+                          "        for line in requests:\n"
+                          "            if b'stall' in line: time.sleep(30)\n"
+                          "            sock.sendall(b'K')\n")
+        with rec.page_backend({'backend': 'lama-onnx-512'}) as backend:
+            page = backend.worker
+            def run(name, limit):
+                page.run(sys.executable, script, 'cpu', os.environ, self.root/name, limit)
+            run('first', 5)
+            first = page.process
+            run('second', 5)
+            self.assertIs(page.process, first)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run('stall', .1)
+            self.assertIsNotNone(first.poll())
+            run('third', 5)
+            last = page.process
+            self.assertIsNot(first, last)
+        self.assertIsNotNone(last.poll())
+
     def test_disk_full_before_replace_preserves_old_checkpoint(self):
         path=self.root/'checkpoint.json';_atomic_json(path,{'stage':'complete'})
         before=path.read_bytes()
