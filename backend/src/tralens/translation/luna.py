@@ -1,4 +1,6 @@
 """Subscription-backed manga lettering through the selected frontier provider."""
+from concurrent.futures import ThreadPoolExecutor
+from itertools import batched, islice
 import json
 from pathlib import Path
 import re
@@ -254,6 +256,44 @@ def supported_mark(source, readings):
     return any(meaningful.intersection(glyphs(r)) for r in readings)
 
 
+def needs_detail(row, decision):
+    if not decision:
+        return False
+    readings = row.get('conflicting_readings')
+    return not decision['english'].strip() or (bool(readings) and decision['source'] not in [row['ocr'], *readings])
+
+
+def review_details(rows, decisions, calls, jobs, state, *, model, image, related, timeout,
+                   language_options, cancelled, assert_source, persist):
+    """Keep each panel's original prompt. Only independent provider calls overlap."""
+    pending = []
+    with ThreadPoolExecutor(max_workers=len(rows)) as pool:
+        for row in rows:
+            if cancelled():
+                raise KeyboardInterrupt(f'{model} review cancelled')
+            assert_source()
+            identity = row['id']
+            record = jobs[identity][0]
+            record['luna_first_decision'] = decisions[identity]
+            record['attempts_started'] += 1
+            state['attempts'] += 1
+            persist()
+            future = pool.submit(decide, [row], image=image, related=related, panel=True,
+                                 atlas=bool(row.get('conflicting_readings')), timeout=timeout,
+                                 model=model, **language_options)
+            pending.append((identity, state['attempts'], future))
+        for identity, number, future in pending:
+            try:
+                detail = future.result()
+                if identity not in detail:
+                    raise ValueError('Missing or malformed region in detail review')
+                decisions[identity] = detail[identity]
+                calls[identity] = number
+            except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                jobs[identity][0]['luna_review_error'] = str(error)[:1024]
+            assert_source()
+
+
 def translate_jobs(jobs, state, *, model, mode, image, related, budget, timeout, persist, assert_source, cancelled, journal):
     from dataclasses import asdict
     from .rendition import printed_clause_break
@@ -313,9 +353,19 @@ def translate_jobs(jobs, state, *, model, mode, image, related, budget, timeout,
             decisions.update(repaired)
             calls.update(dict.fromkeys(repaired, state['attempts']))
         page_order = {identity: index for index, identity in enumerate(decisions)}
+        pairs = {}
+        if mode == 'reviewed':
+            candidates = (row for row in group if needs_detail(row, decisions.get(row['id'])))
+            for pair in batched(islice(candidates, max(0, budget - state['attempts'])), 2):
+                pairs[pair[0]['id']] = pair
         for row in group:
+            jobs[row['id']][0]['attempts_started'] = int(batch_requested) + int(row['id'] in retry_ids)
+        for row in group:
+            if row['id'] in pairs:
+                review_details(pairs[row['id']], decisions, calls, jobs, state, model=model, image=image,
+                               related=related, timeout=timeout, language_options=language_options,
+                               cancelled=cancelled, assert_source=assert_source, persist=persist)
             record, request = jobs[row['id']][:2]
-            record['attempts_started'] = int(batch_requested) + int(row['id'] in retry_ids)
             if row['id'] not in decisions:
                 if not state['settings']['run_local_model']:
                     record['status'] = 'ocr_only'
@@ -329,24 +379,6 @@ def translate_jobs(jobs, state, *, model, mode, image, related, budget, timeout,
                     record['luna_page_order'] = page_order[row['id']]
                 call_number = calls[row['id']]
                 conflict = row.get('conflicting_readings')
-                reread = conflict and decision['source'] not in [row['ocr'],*conflict]
-                if mode == 'reviewed' and (not decision['english'].strip() or reread) and state['attempts'] < budget:
-                    if cancelled():
-                        raise KeyboardInterrupt(f'{model} review cancelled')
-                    assert_source()
-                    record['luna_first_decision'] = decision
-                    record['attempts_started'] += 1
-                    state['attempts'] += 1
-                    persist()
-                    try:
-                        detail = decide([row], image=image, related=related, panel=True, atlas=bool(conflict), timeout=timeout, model=model, **language_options)
-                        if row['id'] not in detail:
-                            raise ValueError('Missing or malformed region in detail review')
-                        decision = detail[row['id']]
-                        call_number = state['attempts']
-                    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
-                        record['luna_review_error'] = str(error)[:1024]
-                    assert_source()
                 if (conflict and decision['english'].strip()
                         and not supported_mark(decision['source'], [row['ocr'], *conflict])):
                     record['luna_uncorroborated_decision'] = decision

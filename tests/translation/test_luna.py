@@ -1,3 +1,4 @@
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +85,37 @@ class LunaTests(unittest.TestCase):
         self.assertTrue(model.call_args_list[0].kwargs['atlas'])
         self.assertTrue(model.call_args_list[1].kwargs['panel'])
         self.assertEqual(len(model.call_args_list[1].args[0]), 1)
+
+    def test_overlapping_reviews_keep_request_ids_and_isolate_failures(self):
+        both_started = threading.Barrier(2, timeout=5)
+
+        def decide(rows, *, panel, **kwargs):
+            if not panel:
+                return {r['id']: dict(id=r['id'], source='かな', reason='uncertain', english='') for r in rows}
+            self.assertEqual(len(rows), 1)
+            both_started.wait()
+            if rows[0]['id'] == 0:
+                raise RuntimeError('first panel failed')
+            return {1: dict(id=1, source='かな', reason='legible', english='Boom!')}
+
+        with patch('tralens.translation.discovery.propose', return_value=[]), patch.object(luna, 'decide', side_effect=decide):
+            state = self.f.run_flow(model=luna.MODEL, run_local_model=True, max_attempts=4)
+        self.assertEqual(state['attempts'], 4)
+        first, second = state['units']
+        self.assertEqual((first['status'], first['luna_call'], first['luna_review_error']),
+                         ('abstained', 2, 'first panel failed'))
+        self.assertEqual((second['status'], second['luna_call']), ('preview', 4))
+        self.assertEqual([u['attempts_started'] for u in state['units']], [2, 2])
+
+    def test_only_first_pending_review_can_take_the_last_attempt(self):
+        def decide(rows, *, panel, **kwargs):
+            return {r['id']: dict(id=r['id'], source='かな', reason='reading', english='Boom!' if panel else '')
+                    for r in rows}
+        with patch('tralens.translation.discovery.propose', return_value=[]), patch.object(luna, 'decide', side_effect=decide):
+            state = self.f.run_flow(model=luna.MODEL, run_local_model=True, max_attempts=3)
+        self.assertEqual(state['attempts'], 3)
+        self.assertEqual([(u['status'], u['attempts_started']) for u in state['units']],
+                         [('preview', 2), ('abstained', 1)])
 
     def test_discovered_regions_join_translation_and_duplicate_boxes_are_skipped(self):
         rows = [dict(box=box, source='ドン', english='Boom!', landmark='test panel')
