@@ -77,7 +77,7 @@ def main(directory):
     model=model_bytes(directory,config)
     h,w=mask.shape
     if rgb.shape!=(h,w,3) or not 0<max(h,w)<=512:raise ValueError('invalid native crop')
-    options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
+    options=ort.SessionOptions();options.intra_op_num_threads=req['limits']['threads'];options.inter_op_num_threads=1
     options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
     started=time.monotonic();session=ort.InferenceSession(model,sess_options=options,providers=['CPUExecutionProvider'])
     session.disable_fallback()

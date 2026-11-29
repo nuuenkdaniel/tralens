@@ -24,6 +24,14 @@ def rect(x1, y1, x2, y2):
 
 
 class NaturalTests(unittest.TestCase):
+    def test_rgb_diff_detects_single_channel_changes_on_strided_images(self):
+        before = np.full((6, 8, 3), 128, dtype=np.uint8)
+        after = before.copy()
+        for channel in range(3):
+            after[channel, 2 * channel, channel] += 1
+        left, right = before[:, ::2], after[:, ::2]
+        np.testing.assert_array_equal(n.rgb_changed(left, right), np.any(left != right, axis=2))
+
     def test_mask_bounds_reject_boolean_and_outside(self):
         for points in ([[True, 1], [9, 1], [5, 9]],
                        [[0, 0], [10, 0], [5, 9]]):

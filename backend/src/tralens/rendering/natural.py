@@ -597,6 +597,12 @@ def cleanup(rgb, interior, permission, protected):
     return Image.fromarray(clean, "RGB"), glyph, color.tolist()
 
 
+def rgb_changed(left, right):
+    """Exact per-pixel RGB inequality, without a separate channel reduction."""
+    return ((left[..., 0] != right[..., 0]) | (left[..., 1] != right[..., 1])
+            | (left[..., 2] != right[..., 2]))
+
+
 def pixel_audit(source, clean, composite, glyph, alpha, protected):
     """Count actual canonical RGB changes; masks alone are not a locality proof."""
     original = np.asarray(source)
@@ -605,9 +611,9 @@ def pixel_audit(source, clean, composite, glyph, alpha, protected):
     require(source.mode == clean.mode == composite.mode == "RGB" and
             source.size == clean.size == composite.size and
             glyph.shape == alpha.shape == protected.shape == original.shape[:2], "pixel audit shape/mode mismatch")
-    clean_diff = np.any(plate != original, axis=2)
-    compose_diff = np.any(result != plate, axis=2)
-    source_diff = np.any(result != original, axis=2)
+    clean_diff = rgb_changed(plate, original)
+    compose_diff = rgb_changed(result, plate)
+    source_diff = rgb_changed(result, original)
     count = lambda pixels: int(np.count_nonzero(pixels))
     return {"source_pixels": int(glyph.size), "cleanup_mask_pixels": count(glyph),
         "clean_changed_pixels": count(clean_diff), "clean_unchanged_pixels": count(~clean_diff),
@@ -916,7 +922,7 @@ def run(mode, *, preview, image, selection, fonts, output, parent=None, compare=
     save_image("clean.png", clean)
     save_image("composite.png", composite)
     for name, value in (("cleanup-diff", clean), ("composite-diff", composite)):
-        diff = np.any(np.asarray(value) != np.asarray(rgb), axis=2)
+        diff = rgb_changed(np.asarray(value), np.asarray(rgb))
         save_image(name+".png", Image.fromarray(diff.astype(np.uint8)*255))
     # Bounded static specimens, independently labelled as thumbnails. These do
     # not replace or rescale full-resolution layout/cleanup/composite evidence.

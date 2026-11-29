@@ -464,7 +464,7 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
     fallback_text = Image.new('RGBA',rgb.size)
     footprint = np.zeros(shape,bool)
     native_alpha = np.asarray(native_text.getchannel('A')) != 0
-    native_erase = np.any(np.asarray(native_clean) != np.asarray(rgb),axis=2) if native_erase is None else native_erase
+    native_erase = n.rgb_changed(np.asarray(native_clean), np.asarray(rgb)) if native_erase is None else native_erase
     reserved = native_alpha | native_erase
     if not replace_all:
         reserved = p.dilate(reserved,2)
@@ -600,10 +600,10 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
     text = Image.alpha_composite(native_text,fallback_text)
     composite = Image.alpha_composite(native_clean.convert('RGBA'),patch_layer)
     composite = Image.alpha_composite(composite,text).convert('RGB')
-    before,after = np.asarray(native_composite),np.asarray(composite)
-    outside = int(np.any(before[~footprint] != after[~footprint],axis=1).sum())
-    native_changed = int(np.any(before[native_alpha] != after[native_alpha],axis=1).sum())
-    clean_changed = int(np.any(before[native_erase & ~reused_clean] != after[native_erase & ~reused_clean],axis=1).sum())
+    changed = n.rgb_changed(np.asarray(native_composite), np.asarray(composite))
+    outside = int(np.count_nonzero(changed & ~footprint))
+    native_changed = int(np.count_nonzero(changed & native_alpha))
+    clean_changed = int(np.count_nonzero(changed & native_erase & ~reused_clean))
     n.require(outside == 0 and native_changed == 0 and clean_changed == 0,'visible translation pixel locality/native preservation failure')
     summary = display_counts(rows)
     summary.update(displayed_translations=summary['clean_replacements']+summary['patch_backed_translations']+summary['nearby_captions']+summary.get('learned_reconstructions',0)+summary.get('aggressive_replacements',0),

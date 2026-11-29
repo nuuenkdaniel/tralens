@@ -35,7 +35,7 @@ class Hardening(unittest.TestCase):
 
     def test_worker_rejects_decoded_pixel_mask_and_model_drift_before_loading(self):
         rgb=np.full((32,40,3),180,np.uint8);mask=np.zeros((32,40),bool);mask[8:20,10:22]=True
-        protected=np.zeros_like(mask);config={'backend':'lama-onnx-512','sha256':rec.MODEL_SHA256,'config_revision':'config'}
+        protected=np.zeros_like(mask);config={'backend':'lama-onnx-512','sha256':rec.MODEL_SHA256,'config_revision':'config','threads':4}
         request=rec.request({'size':[40,32],'sha256':'source'},
             {'member_ids':[1],'request_revision':'translation','text':'Exact'},[0,0,40,32],rgb,mask,mask,protected,
             attempt=0,model=rec.model_identity(config))
@@ -65,6 +65,7 @@ class Hardening(unittest.TestCase):
             worker.main(self.root)
         metadata=json.loads((self.root/'result.json').read_bytes())
         self.assertEqual(metadata['output_pixels_sha256'],rec.pixels_hash(np.full_like(rgb,123)))
+        self.assertEqual(runtime.InferenceSession.call_args.kwargs["sess_options"].intra_op_num_threads, 4)
         self.assertEqual(session.run.call_count,2)
         self.assertEqual(metadata['views'],['native','horizontal_reflection'])
         for file in ('input','mask','commit','protected'):
@@ -74,6 +75,14 @@ class Hardening(unittest.TestCase):
         write();doc=json.loads((self.root/'request.json').read_text());doc['config']['sha256']='foreign'
         (self.root/'request.json').write_text(json.dumps(doc))
         with self.assertRaises(rec.BindingError):worker.inputs(self.root)
+
+    def test_lama_thread_budget_preserves_old_requests_and_rejects_invalid_settings(self):
+        config = {'backend': 'lama-onnx-512', 'sha256': rec.MODEL_SHA256, 'config_revision': 'config'}
+        self.assertEqual(rec.model_identity(config), config)
+        self.assertEqual(rec.lama_threads(config), 2)
+        for value in (0, 5, True, '4', 2.5):
+            with self.subTest(value=value), self.assertRaises(rec.BindingError):
+                rec.model_identity({**config, 'threads': value})
 
     def test_disk_full_before_replace_preserves_old_checkpoint(self):
         path=self.root/'checkpoint.json';_atomic_json(path,{'stage':'complete'})

@@ -1461,8 +1461,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
     if text_mask is not None:
         png('text-probability.png', Image.fromarray(text_mask.raw))
     for name, mask in (('erase-mask', erase_union), ('alpha-mask', np.asarray(text.getchannel('A'))!=0 if visibility_policy=='always-show' else alpha_union), ('protected-mask', protected),
-                       ('cleanup-diff', np.any(np.asarray(clean) != np.asarray(rgb), axis=2)),
-                       ('composite-diff', np.any(np.asarray(composite) != np.asarray(rgb), axis=2))):
+                       ('cleanup-diff', n.rgb_changed(np.asarray(clean), np.asarray(rgb))),
+                       ('composite-diff', n.rgb_changed(np.asarray(composite), np.asarray(rgb)))):
         png(name+'.png', Image.fromarray(mask.astype(np.uint8)*255))
     for i, plan in plans.items():
         row = report['units'][i]

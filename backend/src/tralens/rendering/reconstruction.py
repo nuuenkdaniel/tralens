@@ -36,8 +36,16 @@ def pixels_hash(array):
     return hashlib.sha256(str((array.dtype.str,array.shape)).encode()+array.tobytes()).hexdigest()
 
 
+def lama_threads(config):
+    threads = config.get('threads', 2)
+    require(type(threads) is int and 1 <= threads <= 4, 'LaMa threads must be an integer from 1 to 4')
+    return threads
+
+
 def model_identity(config):
     identity = {key:config.get(key) for key in ('backend','sha256','config_revision')}
+    if config.get('backend') == 'lama-onnx-512' and 'threads' in config:
+        identity['threads'] = lama_threads(config)
     if config.get('prefill'):
         identity['prefill'] = config['prefill']
     return identity
@@ -92,9 +100,10 @@ def configuration(path, policy=None):
         return dict(backend='sdxl-inpaint', model=str(model), python=str(python), sha256=identity,
                     config_revision=revision(config))
     require(policy != 'sdxl', 'inpainting configuration does not match selection')
-    require(set(config)=={'backend','model','sha256','python','use_scope'}
+    require(set(config) - {'threads'} == {'backend','model','sha256','python','use_scope'}
         and config['backend']=='lama-onnx-512' and config['sha256']==MODEL_SHA256
         and config['use_scope']=='private-noncommercial-evaluation', 'unsupported reconstruction configuration/scope')
+    lama_threads(config)
     model=Path(config['model']);python=Path(config['python'])
     require(model.is_absolute() and model.is_file() and not model.is_symlink()
         and model.stat().st_size==MODEL_BYTES,'explicit pinned LaMa model unavailable')
@@ -120,6 +129,8 @@ def request(source,binding,bounds,crop,inference,commit,protected,*,attempt,mode
         'parameters':{'padding':'symmetric image AND mask to 512; no resize','mask_one':'remove'},
         'limits':{'seconds':30,'address_space_bytes':6*1024**3,'cpu_seconds':30,'threads':2},
         'generated_art_is_speculative':True}
+    if model and model.get('backend') == 'lama-onnx-512':
+        evidence['limits']['threads'] = lama_threads(model)
     if model and model.get('backend') == 'sdxl-inpaint':
         evidence.update(seed=42, parameters={'padding':'symmetric to 1024', 'steps':25, 'strength':0.78, 'guidance':6},
                         limits={'seconds':120, 'device':'cuda'})
@@ -170,7 +181,8 @@ class LocalReconstruction:
             Image.fromarray(protected.astype(np.uint8)*255).save(directory/'protected.png')
             (directory/'request.json').write_text(canonical({'request':req,'config':self.config}))
             worker=Path(__file__).with_name('reconstruction_worker.py')
-            env={**os.environ,'OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'2',
+            threads = str(req['limits'].get('threads', 2))
+            env={**os.environ,'OMP_NUM_THREADS':threads,'OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':threads,
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','CUDA_VISIBLE_DEVICES':''}
             if self.config['backend'] == 'sdxl-inpaint':
                 worker = worker.with_name('sdxl_worker.py')
