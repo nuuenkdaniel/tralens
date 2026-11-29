@@ -312,6 +312,21 @@ class ReaderLibraryTests(unittest.TestCase):
         with self.library.archive(book["id"], "original") as file, zipfile.ZipFile(file) as z:
             self.assertEqual(z.read("original/chapter-001/page-0003.webp"), webp.getvalue())
 
+    def test_maintenance_pause_survives_restart_and_resumes_queued_page(self):
+        marker = self.app.root / "queue.paused"
+        self.library.close()
+        marker.touch()
+        self.library = Library(self.app)
+        self.library.add(self.meta, [self.file])
+        self.library.close()
+        self.library = Library(self.app)
+        with self.library.db() as db:
+            self.assertEqual(db.execute("SELECT status FROM pages").fetchone()[0], "queued")
+        self.assertEqual(self.calls, [])
+        marker.unlink()
+        self.finished()
+        self.assertEqual(len(self.calls), 1)
+
     def test_queue_uses_worker_order_and_only_includes_this_accounts_pending_chapters(self):
         self.library.stopped.set()
         self.library.wake.set()
