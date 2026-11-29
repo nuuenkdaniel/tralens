@@ -293,11 +293,11 @@ def make_payload(request, profile, *, images=()):
             raise ValueError("specialist supports one text-only utterance per request")
         unit = next(u for u in request.units if u.unit_id == request.target_ids[0])
         text = unit.selected.text
-        if request.style.source_language in ("Korean", "Chinese") and unit.selected.origin == "raw_main_reading":
+        if request.style.source_language in ("Korean", "ko", "Chinese", "zh") and unit.selected.origin == "raw_main_reading":
             rows = strict_json(unit.selected.evidence_json)
             lines = [row["text"] for row in rows]
             if "".join(lines) == text and len(lines) > 1:
-                if request.style.source_language == "Korean":
+                if request.style.source_language in ("Korean", "ko"):
                     text = " ".join(lines)
                 elif all(len(line.strip()) >= 2 for line in lines):
                     # Preserve stacked sign rows, while keeping inline drop caps attached.
@@ -460,9 +460,11 @@ class PreviewTranslator:
                         message['content'] = message['content'].removesuffix(text)+clarified
                         rendition_evidence['republic_calendar_year'] = clarified
             if (not fragment and not alternate and self.profile.specialist_chat and request.mode == "A"
-                    and len(request.target_ids) == 1 and request.style.source_language in ("Korean", "ko")):
-                guide = ""
-                if HAN.search(text) and HANGUL.search(text):
+                    and len(request.target_ids) == 1 and request.style.source_language in ("Chinese", "zh", "Korean", "ko")):
+                from .rendition import comic_dialogue_guide
+                guide = comic_dialogue_guide(request.style.source_language, text) if request.style.target_language in ("English", "en") else ""
+                korean = request.style.source_language in ("Korean", "ko")
+                if korean and HAN.search(text) and HANGUL.search(text):
                     korean_context = [u.selected.text[:192] for u in self.terminology_units if u.page_json == target.page_json
                                       and u.unit_id != target.unit_id and HANGUL.search(u.selected.text)][:4]
                     if korean_context:
@@ -471,7 +473,7 @@ class PreviewTranslator:
                                  "context supports a personal name. Nearby OCR for context only: "
                                  + json.dumps(korean_context, ensure_ascii=False) + ". ")
                         rendition_evidence["korean_mixed_script_context"] = korean_context
-                elif re.search(r"[ㅋㅎ]{2,}", text):
+                elif korean and not guide and re.search(r"[ㅋㅎ]{2,}", text):
                     guide = ("In dialogue, preserve laughter and casual tone. When the speaker leaves the subject "
                              "unstated, avoid inventing one. Translate suggestions and softening expressions idiomatically. ")
                 if guide:
