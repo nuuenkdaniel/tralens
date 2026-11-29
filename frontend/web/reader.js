@@ -1460,6 +1460,7 @@ document.addEventListener("click", (e) => {
     }).catch(err => toast(err.message));
     return;
   }
+  if (isZoomed()) return;
   reader.classList.add("clean");
   turn((x < 0.5) === (prefs.direction === "rtl") ? 1 : -1);
 });
@@ -1836,12 +1837,18 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") location.hash = "book/" + current().book.id;
 });
+function isZoomed() {
+  return (window.visualViewport?.scale ?? 1) > 1;
+}
+window.visualViewport?.addEventListener("resize", () => {
+  document.documentElement.classList.toggle("zoomed", isZoomed());
+});
 let touch;
 document.addEventListener(
   "touchstart",
   (e) => {
     touch =
-      e.touches.length === 1 && e.target.closest(".canvas") && !e.target.closest("input,.wipe")
+      e.touches.length === 1 && !isZoomed() && e.target.closest(".canvas") && !e.target.closest("input,.wipe")
         ? e.touches[0]
         : null;
   },
@@ -1850,7 +1857,7 @@ document.addEventListener(
 document.addEventListener(
   "touchend",
   (e) => {
-    if (!touch) return;
+    if (!touch || isZoomed()) { touch = null; return; }
     const dx = e.changedTouches[0].clientX - touch.clientX,
       dy = e.changedTouches[0].clientY - touch.clientY;
     touch = null;
@@ -1862,6 +1869,7 @@ document.addEventListener(
   },
   { passive: false },
 );
+document.addEventListener("touchcancel", () => { touch = null; });
 addEventListener("resize", () => { if (config && route()[0] === "read" && !sheet.open) render(); });
 addEventListener("tralens-back", event => {
   if (offline?.back()) { event.preventDefault(); return; }
@@ -2199,7 +2207,7 @@ function dragDivider(e) {
 let wipeStart;
 document.addEventListener("pointerdown", (e) => {
   const area = e.target.closest(".wipe");
-  wipeStart = area && !e.target.matches("input") ? {area, x: e.clientX, dragging: false} : null;
+  wipeStart = area && e.isPrimary && !isZoomed() && !e.target.matches("input") ? {area, x: e.clientX, dragging: false} : null;
 });
 document.addEventListener("pointermove", (e) => {
   if (!wipeStart || !e.buttons || !e.target.closest(".wipe")) return;
