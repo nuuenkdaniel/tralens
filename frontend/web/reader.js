@@ -1150,6 +1150,32 @@ async function retry(book, page) {
   await refresh(true);
   toast("Queued for translation.");
 }
+async function translationInfo(book) {
+  modal("Translation info", '<div class="translation-info" aria-live="polite">Loading…</div>');
+  const panel = sheet.querySelector(".translation-info");
+  try {
+    const chapters = await api("library/books/" + book.id + "/translation-info");
+    if (!panel.isConnected || !sheet.open) return;
+    panel.innerHTML = chapters.map(chapter => '<section><h3>' + esc(chapter.title) + '</h3>' +
+      chapter.groups.map(({first, last, ready, settings}) => {
+        const pages = first === last ? "Page " + first : "Pages " + first + "–" + last;
+        if (!settings) return '<p><b>' + pages + '</b> · ' +
+          (ready ? 'Settings unavailable for this translation.' : 'No translated image yet.') + '</p>';
+        const model = settings.translation_model;
+        const rows = [
+          ["Translator", model === "local" ? "Local" + (settings.local_model ? " · " + settings.local_model : "") : model],
+          ["Source language", sourceLanguages[settings.source_language]],
+          ["Text removal", {preserve: "Keep the artwork", aggressive: "Replace it anyway", legacy: "Legacy"}[settings.removal_policy]],
+          ["Inpainting", {auto: "Auto · per region", classical: "Classical", lama: "LaMa", sdxl: "SDXL"}[settings.reconstruction_policy]],
+        ];
+        return '<p><b>' + pages + '</b></p><dl>' + rows.map(([label, value]) =>
+          '<dt>' + esc(label) + '</dt><dd>' + esc(value || "Not recorded") + '</dd>').join("") + '</dl>';
+      }).join("") + '</section>').join("") || 'No pages yet.';
+  } catch (err) {
+    panel.textContent = err.message;
+  }
+}
+
 function menu(kind) {
   const { book, page } = current();
   if (kind === "reader-prefs")
@@ -1173,6 +1199,7 @@ function menu(kind) {
       '<div class="menu-list">' +
         btn("rename", "Rename manga") +
         btn("book-language", "Manga language") +
+        btn("translation-info", "Translation info") +
         btn("add-chapter", "Add chapter") +
         btn("retry-book", "Translate again") +
         btn("delete", "Delete from library", "danger") +
@@ -1304,6 +1331,7 @@ async function act(action, pageId) {
   }
   if (action === "configure-server") return showServerForm();
   const { book, page } = current();
+  if (action === "translation-info") return translationInfo(book);
   if (
     [
       "book-menu",
