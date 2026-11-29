@@ -302,7 +302,10 @@ def make_payload(request, profile, *, images=()):
                 elif all(len(line.strip()) >= 2 for line in lines):
                     # Preserve stacked sign rows, while keeping inline drop caps attached.
                     heights = [[p[1] for p in row["polygon"]] for row in rows]
-                    if all(sum(b)/len(b) - sum(a)/len(a) > .45*min(max(a)-min(a), max(b)-min(b))
+                    widths = [[p[0] for p in row["polygon"]] for row in rows]
+                    physical_wrap = all(len(line) >= 12 and max(x)-min(x) > 15*(max(y)-min(y))
+                                        for line,x,y in zip(lines,widths,heights))
+                    if not physical_wrap and all(sum(b)/len(b) - sum(a)/len(a) > .45*min(max(a)-min(a), max(b)-min(b))
                            for a,b in zip(heights, heights[1:])):
                         text = "\n".join(lines)
         return _specialist_payload(text, request.style, profile)
@@ -403,7 +406,7 @@ class PreviewTranslator:
             if 'context_crop' in rendition_evidence or 'toolbar_crop' in rendition_evidence:
                 metadata['reduced_capabilities'] = [v for v in metadata['reduced_capabilities'] if v != 'no_context_or_images']
                 metadata['images_supplied'] = True
-            elif 'korean_mixed_script_context' in rendition_evidence or 'gloss_context' in rendition_evidence:
+            elif rendition_evidence.keys() & {'korean_mixed_script_context', 'gloss_context', 'navigation_context', 'republic_calendar_year'}:
                 metadata['reduced_capabilities'] = [v for v in metadata['reduced_capabilities'] if v != 'no_context_or_images']
                 metadata['images_supplied'] = False
             return TranslationResult(request.revision, status, provider=type(self.runtime).__name__,
@@ -435,6 +438,27 @@ class PreviewTranslator:
             else:
                 payload = (make_fragment_payload(request,self.profile,images=images) if fragment
                            else make_payload(request, self.profile, images=images))
+            if (self.page_context and self.profile.specialist_chat and not fragment and not alternate
+                    and request.mode == 'A' and request.style.source_language in ('Chinese','zh')
+                    and request.style.target_language in ('English','en')):
+                from .rendition import navigation_labels, dated_issue_text
+                peers = navigation_labels(request.units[0], self.terminology_units)
+                if peers:
+                    message = payload['messages'][0]
+                    guide = ('The target is one section label in a row of publication topics. '
+                             'Use a short idiomatic English category heading. Interpret technical abbreviations '
+                             'in context. The adjacent labels are reference only: '
+                             + json.dumps(peers,ensure_ascii=False) + '. ')
+                    message['content'] = message['content'].replace('Please translate the following',
+                                                                     guide+'Please translate the following',1)
+                    rendition_evidence['navigation_context'] = peers
+                elif '年度' in text:
+                    clarified = dated_issue_text(text,(u.selected.text for u in self.terminology_units
+                                                      if u.page_json == target.page_json))
+                    message = payload['messages'][0]
+                    if clarified != text and message['content'].endswith(text):
+                        message['content'] = message['content'].removesuffix(text)+clarified
+                        rendition_evidence['republic_calendar_year'] = clarified
             if (not fragment and not alternate and self.profile.specialist_chat and request.mode == "A"
                     and len(request.target_ids) == 1 and request.style.source_language in ("Korean", "ko")):
                 guide = ""

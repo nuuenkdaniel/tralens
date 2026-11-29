@@ -931,7 +931,7 @@ def terminal_kana_mask(crop, bounds, detection):
     return mask
 
 
-def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None):
+def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=()):
     """Independent bounded pass; native successes are retained, then visibility runs.
 
     Every region gets one cheap attempt before any retry. Learned quota is separate
@@ -970,7 +970,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry['reason']='region_budget';summary['budget_exclusions']+=1;continue
         try:
             extent=extents.get(row['unit_id'])
-            bounds,own,protected=geometry.local(row['binding']['member_ids'],reserved,source_priority=True,margin=80,
+            ids = row['binding']['member_ids']
+            margin = 80
+            spaced_label = all(geometry.raw[(type(m).__name__,m)].get('ocr_metadata',{}).get('spaced_hanja') for m in ids)
+            if 'readability_floor' in style and spaced_label:
+                # A vertical byline can be one glyph wide. Give the English name space
+                # to clear surrounding rules at the chosen reader font size.
+                margin = min(192, max(margin, 6 * style['readability_floor']))
+            bounds,own,protected=geometry.local(ids,reserved,source_priority=True,margin=margin,
                 cleanup_polygon=extent['polygon'] if extent else None)
             x,y,r,b=bounds;crop=original[y:b,x:r].copy()
             placement_protected=protected|clearance[y:b,x:r]
@@ -979,7 +986,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 probability=probability[y:b,x:r] if probability is not None else None)
             handwriting = None
             extended_strokes = None
-            ids = row['binding']['member_ids']
+            if row['unit_id'] in inline_captions and probability is not None and ladder:
+                from .printed_contours import caption_initial
+                cap = caption_initial(crop,(x,y),probability[y:b,x:r],
+                                      [geometry.raw[(type(m).__name__,m)] for m in ids],protected,ladder[0][1])
+                if cap is not None:
+                    predicted = cap
+                    ladder = [('measured_caption_ink', cap)] * 2
+                    evidence['caption_ink_pixels'] = int(cap.sum())
             hollow_inference = None
             if probability is not None and all(geometry.raw[(type(m).__name__,m)].get('reason')
                     == 'corroborated_repeated_effect' for m in ids):
@@ -1609,7 +1623,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             source_box = cv2.boundingRect(own.astype(np.uint8))
             vertical_label = (len(ids)==1 and source_box[3]>1.3*source_box[2]
                               and re.fullmatch(r'[一-鿿々]{1,4}', geometry.raw[(type(ids[0]).__name__,ids[0])].get('text','')))
-            jobs.append({'i':i,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
+            jobs.append({'i':i,'spaced_label':spaced_label,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
                 'ladder':ladder,'layer':layer,'proof':proof,'best':None,'retry':False,
                 'wrapped_aside':wrapped_aside,'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
                 'outlined':outlined is not None,'continuations':continuations,'extended_strokes':extended_strokes,
@@ -1645,6 +1659,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # surviving speed line so its original white pixels stay sharp.
                 candidate=cv2.inpaint(crop,np.uint8(inference),3,cv2.INPAINT_TELEA)
                 method='local_painted_strokes'
+            if name == 'measured_caption_ink':
+                # Continue the pale paper through lettering, committing only the measured strokes.
+                surround = p.dilate(mask,4) & ~mask & ~protected
+                paper = crop[surround & (crop.min(axis=2) > 210)]
+                if len(paper) >= 32:
+                    candidate = crop.copy()
+                    candidate[mask] = np.median(paper,axis=0)
+                    method = 'local_painted_strokes'
             if name == 'measured_title_outlines':
                 candidate = crop.copy()
                 candidate[mask] = 255
@@ -2129,8 +2151,18 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 target = row['binding']['text']
                 n.validate_text(target,coverage)
                 lettering = {**style, 'connected_balloon': entry['attempts'][chosen].get('trimmed_to_balloon_paper', False)}
-                layer,metrics = letters(candidate,(sx,sy,sx+sw,sy+sh),job['protected'] | blocked,
-                                        target,font_data,lettering)
+                frame = (sx,sy,sx+sw,sy+sh)
+                occupied = job['protected'] | blocked
+                if job['spaced_label']:
+                    # Blank paper around a byline often carries a rule and printer's marks.
+                    # Prefer a clear spot for the entire English name.
+                    artwork = p.dilate((candidate.min(2) < 165) & ~job['own'], 2)
+                    try:
+                        layer,metrics = letters(candidate,frame,occupied | artwork,target,font_data,lettering)
+                    except ValueError:
+                        layer,metrics = letters(candidate,frame,occupied,target,font_data,lettering)
+                else:
+                    layer,metrics = letters(candidate,frame,occupied,target,font_data,lettering)
             except ValueError:
                 pass
             else:

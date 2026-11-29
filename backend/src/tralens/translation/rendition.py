@@ -1629,3 +1629,69 @@ OUTLINED_FRAGMENT_GUIDE = (
     'The large outlined word was read separately from the finer writing behind it. '
     'It trails off with an ellipsis. Use the depicted activity and nearby dialogue to infer '
     'the interrupted word. Letter that brief action or reaction in English with an ellipsis.')
+
+
+def navigation_labels(target, units):
+    """Recognize a contiguous row of compact headings from the printed baselines."""
+    def label_box(unit):
+        src = unit.selected
+        if (src.origin != 'raw_main_reading' or len(unit.member_ids) != 1 or
+                not re.fullmatch(r'[\u3400-\u9fff·・]{2,14}',src.text)):
+            return None
+        rows = json.loads(src.evidence_json)
+        if not rows or not rows[0].get('polygon') or rows[0].get('confidence',0) < .7:
+            return None
+        x,y = zip(*rows[0]['polygon'])
+        return min(x),min(y),max(x),max(y)
+
+    # A printed list of topics needs all its parts. The compact-heading
+    # prompt can otherwise collapse distinct items into a single category.
+    box = label_box(target)
+    if not box or re.search('[·・]',target.selected.text):
+        return []
+    l,t,r,b = box
+    h = b-t
+    aligned = [(l,r,target)]
+    for unit in units:
+        if unit.unit_id == target.unit_id or unit.page_json != target.page_json or unit.disposition == 'blocked':
+            continue
+        other = label_box(unit)
+        if other:
+            x,y,s,z = other
+            if (abs((y+z)-(t+b)) < h*.6 and .65*h <= z-y <= 1.45*h and s-x >= z-y):
+                aligned.append((x,s,unit))
+    run = []
+    for left,right,unit in sorted(aligned,key=lambda item:item[0]):
+        if run and not -.2*h <= left-run[-1][0] <= 3*h:
+            if any(u.unit_id == target.unit_id for _,u in run):
+                break
+            run = []
+        run.append((right,unit))
+    if len(run) < 5 or not any(u.unit_id == target.unit_id for _,u in run):
+        return []
+    return [u.selected.text for _,u in run if u.unit_id != target.unit_id][:12]
+
+
+def dated_issue_text(source, nearby):
+    """Resolve a short printed year only when the page explicitly names its calendar."""
+    digits = '零一二三四五六七八九'
+    def number(token):
+        token = token.replace('〇','零')
+        if token.isascii() and token.isdecimal():
+            return int(token)
+        if all(ch in digits for ch in token):
+            return int(''.join(str(digits.index(ch)) for ch in token))
+        match = re.fullmatch(r'(?:([一二三四五六七八九])百零?)?(?:([一二三四五六七八九]?)十)?([一二三四五六七八九]?)',token)
+        if match:
+            hundreds,tens,ones = match.groups()
+            return 100*digits.index(hundreds or '零') + (0 if tens is None else 10*digits.index(tens or '一')) + digits.index(ones or '零')
+    years = {number(value) for line in nearby for value in
+             re.findall(r'(?:中華民國|中华民国|民國|民国)([0-9零〇一二三四五六七八九十百]{1,7})年',line)}
+    def expand(match):
+        year = number(match[1])
+        if year in years and year and 1 <= year <= 300:
+            return f'西元{year+1911}年度'
+        return match[0]
+    # Only change abbreviated publication/fiscal years. Explicit eras,
+    # durations, ordinals, and Gregorian dates keep their printed form.
+    return re.sub(r'(?<![第國国0-9零〇一二三四五六七八九十百])([0-9零〇一二三四五六七八九十百]{1,7})年度',expand,source)

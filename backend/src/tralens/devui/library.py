@@ -41,7 +41,13 @@ def reading_text(manifest, detections):
     lines = []
     minimum = None
     unsafe = False
-    for row in sorted(manifest['units'], key=lambda item: item.get('reading_order', len(manifest['units']))):
+    order = manifest.get('reading_image',{}).get('unit_ids')
+    if order:
+        by_id = {row['unit_id']:row for row in manifest['units']}
+        ordered = [by_id[identity] for identity in order]
+    else:
+        ordered = sorted(manifest['units'], key=lambda item: item.get('reading_order', len(manifest['units'])))
+    for row in ordered:
         binding = row.get('binding')
         if not binding or row.get('reason_code') in ('uncorroborated_source', 'replacement_unchanged_text'):
             continue
@@ -132,6 +138,8 @@ class Library:
             for dimension in ("width", "height"):
                 if dimension not in columns:
                     db.execute(f"ALTER TABLE pages ADD COLUMN {dimension} INTEGER")
+            if 'document' not in columns:
+                db.execute("ALTER TABLE pages ADD COLUMN document BLOB")
             if 'reading' not in columns:
                 db.execute("ALTER TABLE pages ADD COLUMN reading TEXT")
             if 'reading_width' not in columns:
@@ -227,13 +235,13 @@ class Library:
                 book["chapters"].append(chap)
             queue = {}
             for r in db.execute(
-                "SELECT id,chapter,name,width,height,status,error,reading_width,reading IS NOT NULL AND reading != '[]' AS has_text,updated,final IS NOT NULL AS ready FROM pages WHERE chapter IN (SELECT chapters.id FROM chapters JOIN books ON chapters.book=books.id WHERE account=?) ORDER BY rowid", (account,)
+                "SELECT id,chapter,name,width,height,status,error,reading_width,document IS NOT NULL AS reflow,reading IS NOT NULL AND reading != '[]' AS has_text,updated,final IS NOT NULL AS ready FROM pages WHERE chapter IN (SELECT chapters.id FROM chapters JOIN books ON chapters.book=books.id WHERE account=?) ORDER BY rowid", (account,)
             ):
                 chapters[r["chapter"]]["pages"].append(dict(r))
                 if r["status"] in ("queued", "running", "waiting"):
                     queue.setdefault(r["chapter"], None)
             used = db.execute(
-                "SELECT coalesce(sum(length(source)+coalesce(length(final),0)),0) FROM pages JOIN chapters ON pages.chapter=chapters.id JOIN books ON chapters.book=books.id WHERE books.account=?", (account,)
+                "SELECT coalesce(sum(length(source)+coalesce(length(final),0)+coalesce(length(document),0)),0) FROM pages JOIN chapters ON pages.chapter=chapters.id JOIN books ON chapters.book=books.id WHERE books.account=?", (account,)
             ).fetchone()[0]
         return dict(books=list(books.values()), bytes=used, queue=list(queue))
 
@@ -426,7 +434,7 @@ class Library:
 
     def image(self, page, variant, account="owner"):
         with self.db() as db:
-            field = "source" if variant == "original" else "final"
+            field = {"original":"source", "aligned":"final", "translated":"coalesce(document,final)"}[variant]
             r = db.execute(
                 f"SELECT mime,{field} AS data FROM pages JOIN chapters ON pages.chapter=chapters.id JOIN books ON chapters.book=books.id WHERE pages.id=? AND books.account=?", (page, account)
             ).fetchone()
@@ -470,7 +478,7 @@ class Library:
         try:
             with self.db() as db, zipfile.ZipFile(archive, "w") as z:
                 rows = db.execute(
-                    "SELECT chapters.id,mime,source,final FROM pages JOIN chapters ON chapters.id=pages.chapter "
+                    "SELECT chapters.id,mime,source,coalesce(document,final) FROM pages JOIN chapters ON chapters.id=pages.chapter "
                     "JOIN books ON books.id=chapters.book WHERE chapters.book=? AND books.account=? ORDER BY chapters.rowid,pages.rowid",
                     (book, account),
                 )
@@ -614,7 +622,13 @@ class Library:
                         "No translated image was produced. Check the translator or try again."
                     ) from exc
                 reading, width = saved_reading(record["directory"])
-                self.finish(row["id"], final, None, reading, width)
+                try:
+                    document = self.app.artifact(job, "run/rendering/reading.png").read_bytes()
+                except RequestError as exc:
+                    if exc.status != 404:
+                        raise
+                    document = None
+                self.finish(row["id"], final, None, reading, width, document)
             except Exception as exc:
                 message = str(exc)
                 settings = json.loads(row['options'])
@@ -622,23 +636,23 @@ class Library:
                     message = "The local translator stopped responding. Check the previous request on the model server before retrying."
                 self.finish(row["id"], None, message)
 
-    def finish(self, page, final, error, reading=None, width=None):
+    def finish(self, page, final, error, reading=None, width=None, document=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if final is not None:
                 previous = db.execute(
-                    "SELECT coalesce(length(final),0) + coalesce(length(CAST(reading AS BLOB)),0) FROM pages "
+                    "SELECT coalesce(length(final),0) + coalesce(length(document),0) + coalesce(length(CAST(reading AS BLOB)),0) FROM pages "
                     "WHERE id=? AND status='running'", (page,)
                 ).fetchone()
                 if previous is None:
                     return
-                size = len(final) + len((reading or "").encode())
+                size = len(final) + len(document or b"") + len((reading or "").encode())
                 require_space(self.path, size)
                 self.check_capacity(db, max(0, size - previous[0]))
             db.execute(
                 "UPDATE pages SET status=?,error=?,final=coalesce(?,final),reading=CASE WHEN ? THEN ? ELSE reading END, "
-                "reading_width=CASE WHEN ? THEN ? ELSE reading_width END,updated=updated+1 WHERE id=? AND status='running'",
-                ("ready" if final else "failed", error, final, final is not None, reading, final is not None, width, page),
+                "document=CASE WHEN ? THEN ? ELSE document END,reading_width=CASE WHEN ? THEN ? ELSE reading_width END,updated=updated+1 WHERE id=? AND status='running'",
+                ("ready" if final else "failed", error, final, final is not None, reading, final is not None, document, final is not None, width, page),
             )
             if final is not None:
                 self.check_capacity(db, 0)

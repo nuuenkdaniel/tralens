@@ -10,6 +10,16 @@ from .font_fixture import synthetic_font
 
 
 class CompactRecovery(unittest.TestCase):
+    def test_compound_wrap_prefers_existing_hyphen_and_keeps_all_characters(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering.compact_lettering import wrap
+
+        font = ImageFont.truetype(BytesIO(synthetic_font()), 21)
+        for text in ('well-known', 'well‐known'):
+            lines = wrap(text, font, font.getlength(text[:6]))
+            self.assertEqual(lines, [text[:5], text[5:]])
+
     def test_caption_band_requires_two_edges_and_excludes_foreign_ink(self):
         own = np.zeros((100,240), bool)
         own[42:57,92:140] = True

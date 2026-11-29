@@ -126,6 +126,25 @@ class ReaderLibraryTests(unittest.TestCase):
         self.assertEqual(self.library.thumbnail(page, "original"), original)
         self.assertEqual(self.library.image(page, "translated")[1], updated.getvalue())
 
+    def test_document_is_served_and_exported_but_comparison_stays_aligned(self):
+        self.library.add(self.meta,[self.file])
+        book = self.finished()
+        page = book['chapters'][0]['pages'][0]['id']
+        with self.library.db() as db:
+            db.execute("UPDATE pages SET status='running' WHERE id=?",(page,))
+        self.library.finish(page,b'aligned',None,document=b'reflow')
+        self.assertTrue(self.library.catalog()['books'][0]['chapters'][0]['pages'][0]['reflow'])
+        self.assertEqual(self.library.image(page,'translated')[1],b'reflow')
+        self.assertEqual(self.library.image(page,'aligned')[1],b'aligned')
+        with self.library.archive(book['id'],'translated') as blob, zipfile.ZipFile(blob) as archive:
+            self.assertEqual(archive.read(archive.namelist()[0]),b'reflow')
+        with self.assertRaises(RequestError):
+            self.library.image(page,'aligned',account='another')
+        with self.library.db() as db:
+            db.execute("UPDATE pages SET status='running' WHERE id=?",(page,))
+        self.library.finish(page,b'fits',None)
+        self.assertEqual(self.library.image(page,'translated')[1],b'fits')
+
     def test_chapters_pages_position_download_and_restart(self):
         first = self.library.add(self.meta, [self.file, self.file])
         self.library.add(

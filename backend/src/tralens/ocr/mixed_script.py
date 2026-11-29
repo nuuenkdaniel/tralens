@@ -25,9 +25,12 @@ def reread_lettering(image, boxes, language, settings):
                                cpu_threads=settings["cpu_threads"], enable_mkldnn=False)
 
     if language == "zh":
+        from .printed_page import recover_missing_lines
+        recover_missing_lines(image,boxes,reader)
         recover_caption_initials(image, boxes, reader)
         recover_caption_ends(image, boxes, reader)
     elif language == "ko":
+        recover_spaced_hanja(image, boxes, reader)
         recover_vertical_hanja(image, boxes, reader)
         recover_isolated_hanja(image, boxes, reader)
 
@@ -243,3 +246,67 @@ def recover_vertical_hanja(image, boxes, reader):
         recovered.ocr_metadata["mixed_script_reread"] = dict(previous_text=box.text, previous_confidence=box.confidence,
                                                              hangul=prefix, hanja=suffix, cut=int(cut))
         boxes[index] = recovered
+
+
+def recover_spaced_hanja(image, boxes, reader):
+    """Verify widely spaced vertical Hanja as individual glyphs and as one complete line."""
+    candidates = []
+    for index,box in enumerate(boxes):
+        if box.text.strip():
+            continue
+        x,y,r,b = box.bbox
+        width = r-x+1
+        if x<0 or y<0 or not 16<=width<=100 or not .65*width<=b-y<=4.2*width:
+            continue
+        chip = image[y:b+1,x:r+1]
+        if not chip.size or np.mean(chip.min(2)>=220)<.60:
+            continue
+        ink = cv2.cvtColor(chip,cv2.COLOR_BGR2GRAY)<160
+        active = np.flatnonzero(ink.sum(1)>=2)
+        if not len(active):
+            continue
+        # A header or bullet can share the first detector box with the line.
+        band = np.split(active,np.flatnonzero(np.diff(active)>max(3,.20*width))+1)[-1]
+        top,bottom = int(band[0]),int(band[-1]+1)
+        cols = np.flatnonzero(ink[top:bottom].any(0))
+        left,right = int(cols[0]),int(cols[-1]+1)
+        if not (.58*width<=right-left and .62*(right-left)<=bottom-top<=1.45*(right-left)):
+            continue
+        candidates.append((x+left,y+top,x+right,y+bottom,index))
+    chains = []
+    for l,t,r,b,index in sorted(candidates,key=lambda record:record[1]):
+        matches = [chain for chain in chains for x,y,rr,bb,_ in [chain[-1]]
+                   if abs((l+r)-(x+rr)) < .55*(r-l) and .7*(bb-y)<=b-t<=1.4*(bb-y)
+                   and .55*(bb-y)<=t-bb<=3.5*(bb-y)]
+        if len(matches)==1:
+            matches[0].append((l,t,r,b,index))
+        else:
+            chains.append([(l,t,r,b,index)])
+    for chain in [c for c in chains if 3<=len(c)<=5][:4]:
+        centers=[(t+b)/2 for _,t,_,b,_ in chain]
+        advances=np.diff(centers)
+        if max(advances)>1.30*min(advances):
+            continue
+        gaps = [image[b:t,min(x,l):max(r,s)].min(2) for (x,_,r,b,_),(l,t,s,_,_) in zip(chain,chain[1:])]
+        if any(np.mean(gap >= 220) < .94 or (gap < 160).mean(axis=1).max() > .22 for gap in gaps):
+            continue
+        han = reader(PROFILES['v6_medium'][1])
+        if han is None:
+            return
+        tiles=[]
+        for l,t,r,b,_ in chain:
+            tile=cv2.copyMakeBorder(image[t:b,l:r],3,3,3,3,cv2.BORDER_CONSTANT,value=(255,255,255))
+            tiles.append(cv2.resize(tile,(48,48),interpolation=cv2.INTER_CUBIC))
+        *single,line = han.predict([*tiles,np.concatenate(tiles,axis=1)])
+        text = ''.join(row['rec_text'] for row in single)
+        confidence = min(float(row['rec_score']) for row in [*single,line])
+        if confidence<.93 or not all(HAN.fullmatch(v['rec_text']) for v in single) or line['rec_text']!=text:
+            continue
+        ids=[boxes[i].box_id for *_,i in chain]
+        for (l,t,r,b,i),row in zip(chain,single):
+            old=boxes[i]
+            points=[(l-1,t-1),(r,t-1),(r,b),(l-1,b)]
+            glyph=Text_Box(old.box_id,confidence,np.clip(points,(0,0),(image.shape[1]-1,image.shape[0]-1)),row['rec_text'])
+            glyph.ocr_metadata.update({k:v for k,v in old.ocr_metadata.items() if k!='candidates'})
+            glyph.ocr_metadata['spaced_hanja']={'ids':ids,'line':text,'original_polygon':old.paddle_poly.tolist()}
+            boxes[i]=glyph

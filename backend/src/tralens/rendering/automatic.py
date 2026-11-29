@@ -367,7 +367,7 @@ def derive_plan(rgb, detections, member_ids, *, context=None):
 
 def implementation_hash():
     return n.revision({name: n.digest(n.read_explicit(Path(__file__).parent.resolve()/name, 256*1024))
-                       for name in ('automatic.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
+                       for name in ('automatic.py', 'document.py', '../ocr/printed_page.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
 
 
 def _report_html(report):
@@ -1287,6 +1287,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             report['units'],clean,text,composite,erase_union,layout_union,recovery_artifacts,report['reconstruction_summary'] = aggressive.recover(
                 rgb,source,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,
                 backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
+                inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
+                    if reconstruction_policy == 'auto' else (),
                 probability=text_mask.raw if text_mask is not None else None,extents=extents)
         except reconstruction.BindingError:
             raise
@@ -1459,6 +1461,18 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             layer = Image.new('RGBA', rgb.size)
             layer.paste(tiles[i][0], tiles[i][1])
             png(f'unit-{i:03d}-text.png', layer)
+    if (enforce_min_size and visibility_policy == 'always-show' and removal_policy == 'aggressive'
+            and confidence_settings is None and max_units is None):
+        from .document import reader_document
+        document = reader_document(rgb,raw,report['units'],*faces.primary,min_size)
+        if document is not None:
+            article,order = document
+            stream = BytesIO()
+            article.save(stream,format='PNG')
+            # Reserve the existing review and manifest budgets before admitting this optional image.
+            if total+stream.tell() <= 116*1024*1024 and sum(not k.startswith('recovery-') for k in blobs) <= MAX_ARTIFACTS-3:
+                add('reading.png',stream.getvalue())
+                report['reading_image'] = {'file':'reading.png','height':article.height,'unit_ids':order}
     # Specimen metadata is part of the exact deterministic output revision too.
     report['job_revision'] = n.revision({k: v for k, v in report.items() if k not in ('job_revision', 'artifacts')})
     page = _report_html(report)

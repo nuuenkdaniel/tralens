@@ -27,6 +27,14 @@ class ChapterLanguageTests(unittest.TestCase):
                 votes = language_votes([shared], [korean])
                 self.assertEqual({lang: n for lang, n in votes.items() if n}, expected)
 
+    def test_printed_year_needs_an_explicit_calendar_and_date_context(self):
+        from tralens.translation.rendition import dated_issue_text
+        page = ['中華民國一百一十三年春季號']
+        self.assertEqual(dated_issue_text('113年度研討會',page),'西元2024年度研討會')
+        self.assertEqual(dated_issue_text('經過113年',page),'經過113年')
+        self.assertEqual(dated_issue_text('2024年度研討會',page),'2024年度研討會')
+        self.assertEqual(dated_issue_text('113年度研討會',[]),'113年度研討會')
+
     def test_caption_initials_keep_panel_order_and_respect_borders(self):
         def group(identity, text, x, y, width):
             return Text_Group([SimpleNamespace(box_id=identity, text=text, bbox=(x, y, x+width, y+12))])

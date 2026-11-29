@@ -20,7 +20,7 @@ def wrap(text, font, width):
                     lo = mid
                 else:
                     hi = mid - 1
-            cut = max((i+1 for i,c in enumerate(paragraph[:lo]) if c.isspace()), default=lo)
+            cut = max((i+1 for i,c in enumerate(paragraph[:lo]) if c.isspace() or c in '-‐'), default=lo)
             if cut == 0:
                 return None
             # If a forced break lands just before closing punctuation, carry
@@ -72,6 +72,10 @@ def fit(text, font_data, bounds, blocked, style, clean):
             words = text.split()
             if words:
                 spans.append(math.ceil(max(font.getlength(word) for word in set(words))) + 2)
+                # A hyphen already marks a natural break in narrow names and compounds.
+                if '-' in text or '‐' in text:
+                    parts = text.replace('-', '- ').replace('‐', '‐ ').split()
+                    spans.append(math.ceil(max(font.getlength(part) for part in parts)) + 2)
             spans.extend(range(max(size * 3, preferred // 2), min(w, 2 * preferred), size))
         widths = sorted({min(w-2,max(8,v)) for v in spans})
         for width in widths:

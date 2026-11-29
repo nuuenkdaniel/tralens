@@ -1257,6 +1257,41 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     independent = []
     if source_language == "zh":
         groups = join_chinese_inline(group_slanted_caption_rows(groups), bgr)
+    # A faint repeated imprint can cross a dark heading. Keep their source
+    # readings independent before asking either translator for English.
+    from .printed_page import repeated_print, join_printed_paragraphs
+    if len(groups) >= 8 and any(len(g.group) > 1 for g in groups):
+        imprint = repeated_print(ink.gray,
+                                 [(b.box_id,b.text,b.poly) for g in groups for b in g.group])
+        if imprint:
+            split = []
+            for group in groups:
+                foreground = [b for b in group.group if b.box_id not in imprint]
+                background = [b for b in group.group if b.box_id in imprint]
+                if foreground and background:
+                    split.extend(Text_Group(part, method='separate_print_layers', direction=group.direction)
+                                 for part in (foreground,background))
+                else:
+                    split.append(group)
+            groups = split
+    if source_language == 'zh':
+        groups = join_printed_paragraphs(groups,ink.gray)
+    if source_language == 'ko':
+        for raw,box in ordered:
+            if 'spaced_hanja' not in raw.metadata_json:
+                continue
+            ids = json.loads(raw.metadata_json)['spaced_hanja']['ids']
+            if (ids[0] != box.box_id or not set(ids).isdisjoint(set(annotations) | set(annotations.values()))
+                    or not all(i in by_id for i in ids)):
+                continue
+            remaining = []
+            for group in groups:
+                rest = [member for member in group.group if member.box_id not in ids]
+                if len(rest) == len(group.group):
+                    remaining.append(group)
+                elif rest:
+                    remaining.append(Text_Group(rest,method=group.method,direction=group.direction))
+            groups = remaining + [Text_Group([by_id[i][1] for i in ids],method='spaced_hanja',direction='vertical')]
     for group in groups:
         if len(group.group) == 2:
             first, second = sorted(group.group, key=lambda box: box.bbox[0])
