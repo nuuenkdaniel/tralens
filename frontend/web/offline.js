@@ -109,7 +109,9 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
     const old = progress.get(id);
     if (old?.saved === saved && old.total === total && old.running === running) return;
     progress.set(id, {saved, total, running});
-    progressChanged(id);
+    const wasComplete = old?.saved > 0 && old.saved === old.total;
+    const isComplete = saved > 0 && saved === total;
+    progressChanged(id, wasComplete !== isComplete);
   }
   const button = (action, label) => '<button class="btn" data-local="' + action + '">' + label + '</button>';
   function releaseImage() {
@@ -298,7 +300,7 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
   };
   let swipe;
   dialog.addEventListener("touchstart", e => {
-    swipe = e.touches.length === 1 && e.target.closest(".offline-canvas") ? e.touches[0] : null;
+    swipe = e.touches.length === 1 && (window.visualViewport?.scale ?? 1) <= 1 && e.target.closest(".offline-canvas") ? e.touches[0] : null;
   }, {passive: true});
   dialog.addEventListener("touchend", e => {
     if (!swipe) return;
@@ -308,6 +310,7 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
     if (Math.abs(dx) > 65 && Math.abs(dx) > 1.6*Math.abs(dy) && (window.visualViewport?.scale ?? 1) <= 1)
       turn((dx > 0) === (direction() === "rtl") ? 1 : -1);
   }, {passive: true});
+  dialog.addEventListener("touchcancel", () => { swipe = null; });
   dialog.onclick = async e => {
     const cmd = e.target.closest("[data-local]")?.dataset.local;
     if (!cmd) return;
@@ -326,7 +329,7 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
           await store.remove(id);
           ++reads;
           progress.delete(id);
-          if (!disposed) progressChanged(id);
+          if (!disposed) progressChanged(id, true);
         }
         feedback = "";
         await list();

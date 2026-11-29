@@ -2,6 +2,9 @@
   "appId": "app.tralens.reader",
   "appName": "Tralens",
   "webDir": "www",
+  "android": {
+    "zoomEnabled": true
+  },
   "server": {
     "hostname": "localhost:7871",
     "androidScheme": "http"

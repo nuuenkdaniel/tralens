@@ -155,6 +155,13 @@ class ReaderLibraryTests(unittest.TestCase):
         self.assertTrue(
             all(c["translation_model"] == "gpt-6.2-sol" for c in self.calls)
         )
+        info = self.library.translation_info(book["id"], "owner")
+        first_group, = info[0]["groups"]
+        self.assertEqual((first_group["first"], first_group["last"]), (1, 2))
+        self.assertEqual(first_group["settings"]["translation_model"], "gpt-6.2-sol")
+        with self.assertRaises(RequestError) as denied:
+            self.library.translation_info(book["id"], "another-account")
+        self.assertEqual(denied.exception.status, 404)
         p = book["chapters"][1]["pages"][0]
         self.library.change("position", dict(book=book["id"], page=p["id"]))
         self.library.close()
@@ -177,8 +184,30 @@ class ReaderLibraryTests(unittest.TestCase):
         )
         self.finished()
         self.assertEqual(self.calls[-1]["translation_model"], "local")
+        group = self.library.translation_info(book["id"], "owner")[1]["groups"][0]
+        self.assertEqual(group["settings"]["local_model"], self.app.config.model)
+        self.assertEqual(group["settings"]["source_language"], "ja")
+        with self.library.db() as db:
+            db.execute("UPDATE pages SET status='running',options='{}' WHERE id=?", (p["id"],))
+        self.library.finish(p["id"], None, "Retry failed")
+        self.assertEqual(self.library.translation_info(book["id"], "owner")[1]["groups"][0], group)
         self.library.change("delete", dict(book=book["id"]))
         self.assertEqual(self.library.catalog()["books"], [])
+
+    def test_translation_info_migrates_only_known_successful_settings(self):
+        self.library.add(self.meta, [self.file, self.file])
+        book = self.finished()
+        page = book["chapters"][0]["pages"][1]["id"]
+        self.library.close()
+        with self.library.db() as db:
+            db.execute("ALTER TABLE pages DROP COLUMN translated_with")
+            db.execute("UPDATE pages SET status='failed',options='{}' WHERE id=?", (page,))
+        self.library = Library(self.app)
+        first, second = self.library.translation_info(book["id"], "owner")[0]["groups"]
+        self.assertEqual(first["settings"]["translation_model"], "gpt-6.2-sol")
+        self.assertIsNone(first["settings"]["source_language"])
+        self.assertTrue(second["ready"])
+        self.assertIsNone(second["settings"])
 
     def test_chapter_language_is_cached_and_can_be_overridden(self):
         added = self.library.add(self.meta, [self.file, self.file])

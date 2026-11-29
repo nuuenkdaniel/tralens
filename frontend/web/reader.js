@@ -2,7 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const root = $("#root"),
   sheet = $("#sheet");
 const defaults = {
-  translator: "local",
+  translator: null,
   paint: "auto",
   protection: "all",
   direction: "rtl",
@@ -12,6 +12,7 @@ const defaults = {
   theme: "system",
   comparison: "swipe",
   sort: "recent",
+  offlineOnly: false,
 };
 let prefs = { ...defaults };
 try {
@@ -146,6 +147,7 @@ async function api(path, body, reconnect = true, send = fetch) {
       location.reload();
       throw Error("The signed-in account changed.");
     }
+    if (fresh.chatgpt_connected && !fresh.chatgpt_models) fresh.chatgpt_models = config.chatgpt_models;
     config = fresh;
     return api(path, body, false, send);
   }
@@ -209,11 +211,15 @@ async function refresh(force = false) {
   }
   if (force || (uploadsChanged && route()[0] === "queue") || JSON.stringify(previous) !== JSON.stringify(data)) render();
 }
+function translationModel() {
+  const terra = "gpt-6.1-terra";
+  return prefs.translator ?? (config.chatgpt_connected && config.chatgpt_models?.includes(terra) ? terra : "local");
+}
 function settings() {
   const protect = prefs.protection === "protect";
   return {
     mode: "render",
-    translation_model: prefs.translator,
+    translation_model: translationModel(),
     reconstruction_policy: protect ? "classical" : prefs.paint,
     replacement_policy: protect ? "confidence-gated" : "all",
     removal_policy: protect ? "preserve" : "aggressive",
@@ -222,7 +228,7 @@ function settings() {
   };
 }
 function privacy() {
-  return prefs.translator === "local"
+  return translationModel() === "local"
     ? "Pages stay on your server. Text is sent to your configured Ollama service."
     : "Page images and detected text are sent to OpenAI through the account connected to your server.";
 }
@@ -334,9 +340,13 @@ function card(b) {
   );
 }
 function shelf() {
-  const books = catalog.books.filter((b) =>
-    b.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
-  );
+  const offlineOnly = offline && prefs.offlineOnly;
+  const term = query.toLocaleLowerCase();
+  const books = catalog.books.filter(book => book.title.toLocaleLowerCase().includes(term) &&
+    (!offlineOnly || book.chapters.some(chapter => {
+      const copy = offline.progress(chapter.id);
+      return copy?.saved > 0 && copy.saved === copy.total;
+    })));
   books.sort((a, b) =>
     prefs.sort === "title"
       ? a.title.localeCompare(b.title)
@@ -344,6 +354,9 @@ function shelf() {
         ? b.added - a.added
         : (b.last_read || b.added) - (a.last_read || a.added),
   );
+  if (offlineOnly && !books.length)
+    return '<p class="meta shelf-empty">' + (query ? 'No downloaded manga match your search.' :
+      'No downloaded manga yet. Open a manga and choose Save offline on a chapter.') + '</p>';
   return books.map(card).join("") || '<p class="meta">No matching manga.</p>';
 }
 function library() {
@@ -375,10 +388,13 @@ function library() {
   return (
     header(false) +
     '<main class="wrap"><h1>Your library</h1>' +
-    hero +
-    '<div class="tools"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
+    (offline && prefs.offlineOnly ? "" : hero) +
+    '<div class="tools"><div class="library-search"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
     esc(query) +
     '">' +
+    (offline ? '<button type="button" class="offline-filter" data-action="filter-offline" aria-pressed="' +
+      Boolean(prefs.offlineOnly) + '">' + icon(prefs.offlineOnly ? "check" : "download") + 'Downloaded</button>' : '') +
+    '</div>' +
     choicesField(
       "sort",
       [
@@ -437,10 +453,10 @@ const readingFields = [
     ],
   ],
 ];
-function field([key, label, choices]) {
+function field([key, label, choices], selected = prefs[key]) {
   return '<label class="field">' + esc(label) + '<select data-pref="' + key + '">' +
     choices.map(([value, text, unavailable]) =>
-      '<option value="' + esc(value) + '"' + (prefs[key] === value ? ' selected' : '') +
+      '<option value="' + esc(value) + '"' + (selected === value ? ' selected' : '') +
       (unavailable ? ' disabled' : '') + '>' + esc(text) +
       (unavailable ? ' · unavailable' : '') + '</option>'
     ).join('') + '</select></label>';
@@ -449,8 +465,8 @@ function field([key, label, choices]) {
 function preferences() {
   const translators = [
     ["local", "Local · " + config.model],
-    ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.1-terra", "GPT-6.1 Terra"],
+    ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.2-sol", "GPT-6.2 Sol"],
   ].filter(([id]) => id === "local" || !config.chatgpt_models || config.chatgpt_models.includes(id));
   return (
@@ -459,7 +475,7 @@ function preferences() {
     '<section class="panel fields"><h2>Server</h2><p>' + esc(location.origin) + '</p>' + btn("configure-server", "Change server", "", "server") + '</section>' +
     '<section class="panel fields"><h2>Account</h2><p>Signed in as <b>' + esc(config.username) + '</b></p>' + btn("owner-logout", "Sign out") + "</section>" +
     '<section class="panel fields"><h2>Translation</h2>' +
-    field(["translator", "Translation model", translators]) +
+    field(["translator", "Translation model", translators], translationModel()) +
     '<p class="hint">' +
     esc(privacy()) +
     "</p>" +
@@ -487,7 +503,7 @@ function preferences() {
       : "") +
     "</section>" +
     '<section class="panel fields"><h2>Reading</h2>' +
-    readingFields.map(field).join("") +
+    readingFields.map(setting => field(setting)).join("") +
     field([
       "theme",
       "Appearance",
@@ -1125,7 +1141,7 @@ function drawAdd() {
       esc(privacy()) +
       '</p><div class="error" role="alert" id="import-error">' + esc(draft.fileError) + '</div><button class="primary" ' +
       (!draft.files.length || !config.render_enabled ? "disabled" : "") +
-      (prefs.translator === "local" ? ">Add &amp; translate</button>" : ">Add &amp; translate with ChatGPT</button>") +
+      (translationModel() === "local" ? ">Add &amp; translate</button>" : ">Add &amp; translate with ChatGPT</button>") +
       (!config.render_enabled
         ? '<p class="error">Rendering is unavailable. Start the backend with a font manifest.</p>'
         : "") +
@@ -1138,7 +1154,7 @@ function reorder(i, j) {
   drawAdd();
 }
 async function retry(book, page) {
-  if (prefs.translator !== "local" &&
+  if (translationModel() !== "local" &&
       !window.confirm("Translate again with ChatGPT? Tralens will send the selected pages and detected text to OpenAI and process the queue in the background.")) return;
   await api("library/retry", {
     book: book.id,
@@ -1150,13 +1166,39 @@ async function retry(book, page) {
   await refresh(true);
   toast("Queued for translation.");
 }
+async function translationInfo(book) {
+  modal("Translation info", '<div class="translation-info" aria-live="polite">Loading…</div>');
+  const panel = sheet.querySelector(".translation-info");
+  try {
+    const chapters = await api("library/books/" + book.id + "/translation-info");
+    if (!panel.isConnected || !sheet.open) return;
+    panel.innerHTML = chapters.map(chapter => '<section><h3>' + esc(chapter.title) + '</h3>' +
+      chapter.groups.map(({first, last, ready, settings}) => {
+        const pages = first === last ? "Page " + first : "Pages " + first + "–" + last;
+        if (!settings) return '<p><b>' + pages + '</b> · ' +
+          (ready ? 'Settings unavailable for this translation.' : 'No translated image yet.') + '</p>';
+        const model = settings.translation_model;
+        const rows = [
+          ["Translator", model === "local" ? "Local" + (settings.local_model ? " · " + settings.local_model : "") : model],
+          ["Source language", sourceLanguages[settings.source_language]],
+          ["Text removal", {preserve: "Keep the artwork", aggressive: "Replace it anyway", legacy: "Legacy"}[settings.removal_policy]],
+          ["Inpainting", {auto: "Auto · per region", classical: "Classical", lama: "LaMa", sdxl: "SDXL"}[settings.reconstruction_policy]],
+        ];
+        return '<p><b>' + pages + '</b></p><dl>' + rows.map(([label, value]) =>
+          '<dt>' + esc(label) + '</dt><dd>' + esc(value || "Not recorded") + '</dd>').join("") + '</dl>';
+      }).join("") + '</section>').join("") || 'No pages yet.';
+  } catch (err) {
+    panel.textContent = err.message;
+  }
+}
+
 function menu(kind) {
   const { book, page } = current();
   if (kind === "reader-prefs")
     return modal(
       "Reader settings",
       '<div class="fields">' +
-        readingFields.map(field).join("") +
+        readingFields.map(setting => field(setting)).join("") +
         field([
           "comparison",
           "Compare pages",
@@ -1173,6 +1215,7 @@ function menu(kind) {
       '<div class="menu-list">' +
         btn("rename", "Rename manga") +
         btn("book-language", "Manga language") +
+        btn("translation-info", "Translation info") +
         btn("add-chapter", "Add chapter") +
         btn("retry-book", "Translate again") +
         btn("delete", "Delete from library", "danger") +
@@ -1282,6 +1325,13 @@ async function act(action, pageId) {
       '<button class="primary">Apply and translate</button></form>');
     return;
   }
+  if (action === "filter-offline") {
+    prefs.offlineOnly = !prefs.offlineOnly;
+    save();
+    render();
+    root.querySelector(".offline-filter")?.focus({preventScroll: true});
+    return;
+  }
   if (action === "offline-library") return offline?.list();
   if (action === "save-offline") {
     const {book} = current();
@@ -1304,6 +1354,7 @@ async function act(action, pageId) {
   }
   if (action === "configure-server") return showServerForm();
   const { book, page } = current();
+  if (action === "translation-info") return translationInfo(book);
   if (
     [
       "book-menu",
@@ -1371,7 +1422,7 @@ async function act(action, pageId) {
     await api("chatgpt/disconnect", {});
     config.chatgpt_connected = false;
     config.chatgpt_models = null;
-    prefs.translator = "local";
+    prefs.translator = null;
     save();
     render();
     toast("ChatGPT disconnected.");
@@ -1442,6 +1493,7 @@ document.addEventListener("click", (e) => {
     }).catch(err => toast(err.message));
     return;
   }
+  if (isZoomed()) return;
   reader.classList.add("clean");
   turn((x < 0.5) === (prefs.direction === "rtl") ? 1 : -1);
 });
@@ -1564,7 +1616,7 @@ document.addEventListener("change", async (e) => {
     if (el.dataset.pref === "translator" && el.value !== "local" && config.frontier_provider === "chatgpt" &&
         !(config.chatgpt_connected && config.chatgpt_models?.includes(el.value))) {
       const requested = el.value;
-      el.value = prefs.translator;
+      el.value = translationModel();
       if (config.chatgpt_connected) {
         let result;
         try { result = await api("chatgpt/models"); } catch (err) { toast(err.message); return; }
@@ -1818,12 +1870,18 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") location.hash = "book/" + current().book.id;
 });
+function isZoomed() {
+  return (window.visualViewport?.scale ?? 1) > 1;
+}
+window.visualViewport?.addEventListener("resize", () => {
+  document.documentElement.classList.toggle("zoomed", isZoomed());
+});
 let touch;
 document.addEventListener(
   "touchstart",
   (e) => {
     touch =
-      e.touches.length === 1 && e.target.closest(".canvas") && !e.target.closest("input,.wipe")
+      e.touches.length === 1 && !isZoomed() && e.target.closest(".canvas") && !e.target.closest("input,.wipe")
         ? e.touches[0]
         : null;
   },
@@ -1832,7 +1890,7 @@ document.addEventListener(
 document.addEventListener(
   "touchend",
   (e) => {
-    if (!touch) return;
+    if (!touch || isZoomed()) { touch = null; return; }
     const dx = e.changedTouches[0].clientX - touch.clientX,
       dy = e.changedTouches[0].clientY - touch.clientY;
     touch = null;
@@ -1844,6 +1902,7 @@ document.addEventListener(
   },
   { passive: false },
 );
+document.addEventListener("touchcancel", () => { touch = null; });
 addEventListener("resize", () => { if (config && route()[0] === "read" && !sheet.open) render(); });
 addEventListener("tralens-back", event => {
   if (offline?.back()) { event.preventDefault(); return; }
@@ -1889,7 +1948,7 @@ const nativeConnection = window.Capacitor?.isPluginAvailable?.("ReaderConnection
 const nativeUploads = window.Capacitor?.isPluginAvailable?.("ReaderUploads") ? window.Capacitor.Plugins.ReaderUploads : null;
 const offlineModule = nativeConnection ? await import("./offline.js") : null;
 const offlineKey = "tralens-offline-account";
-let offline, offlineUser;
+let offline, offlineUser, shelfFrame;
 function bindDownloads(user) {
   if (!offlineModule) return;
   if (user) localStorage.setItem(offlineKey, user);
@@ -1899,7 +1958,14 @@ function bindDownloads(user) {
   offlineUser = user;
   offline = user ? offlineModule.downloads(user, {
     escape: esc, notify: toast, direction: () => prefs.direction,
-    progressChanged(id) {
+    progressChanged(id, availabilityChanged) {
+      if (availabilityChanged && prefs.offlineOnly && $("#shelf") && !shelfFrame) {
+        shelfFrame = requestAnimationFrame(() => {
+          shelfFrame = 0;
+          const grid = $("#shelf");
+          if (grid && prefs.offlineOnly) grid.innerHTML = shelf();
+        });
+      }
       const button = root.querySelector('[data-action="save-offline"][data-id="' + CSS.escape(id) + '"]');
       if (button && offline) button.innerHTML = offlineButtonContent(id);
     },
@@ -2108,9 +2174,16 @@ async function init() {
       prefs = {...defaults, ...JSON.parse(saved || "{}")};
       document.documentElement.dataset.theme = prefs.theme;
     } catch { prefs = {...defaults}; }
-    if (prefs.translator !== "local" && (config.chatgpt_connected === false ||
+    if (!prefs.translator && config.chatgpt_connected && !config.chatgpt_models) {
+      try {
+        const result = await api("chatgpt/models");
+        config.chatgpt_connected = result.state === "connected";
+        if (config.chatgpt_connected) config.chatgpt_models = result.models;
+      } catch { /* Local translation remains available when the catalog is unreachable. */ }
+    }
+    if (prefs.translator && prefs.translator !== "local" && (config.chatgpt_connected === false ||
         (config.chatgpt_models && !config.chatgpt_models.includes(prefs.translator)))) {
-      prefs.translator = "local";
+      prefs.translator = null;
       save();
       toast("Local translation is selected. Choose a GPT model in Settings to connect.");
     }
@@ -2174,7 +2247,7 @@ function dragDivider(e) {
 let wipeStart;
 document.addEventListener("pointerdown", (e) => {
   const area = e.target.closest(".wipe");
-  wipeStart = area && !e.target.matches("input") ? {area, x: e.clientX, dragging: false} : null;
+  wipeStart = area && e.isPrimary && !isZoomed() && !e.target.matches("input") ? {area, x: e.clientX, dragging: false} : null;
 });
 document.addEventListener("pointermove", (e) => {
   if (!wipeStart || !e.buttons || !e.target.closest(".wipe")) return;

@@ -144,6 +144,14 @@ class Library:
                 db.execute("ALTER TABLE pages ADD COLUMN reading TEXT")
             if 'reading_width' not in columns:
                 db.execute("ALTER TABLE pages ADD COLUMN reading_width INTEGER")
+            if "translated_with" not in columns:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("ALTER TABLE pages ADD COLUMN translated_with TEXT")
+                # A retry overwrites options before it replaces the translated image.
+                # Only ready legacy pages still have the successful request's settings.
+                db.execute("""UPDATE pages SET translated_with=json_remove(options,'$.source_language')
+                              WHERE status='ready' AND final IS NOT NULL""")
+                db.commit()
             chapter_columns = {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}
             # Imported chapters predating language selection were processed as Japanese.
             for name, declaration in (("source_language", "TEXT NOT NULL DEFAULT 'ja'"),
@@ -244,6 +252,31 @@ class Library:
                 "SELECT coalesce(sum(length(source)+coalesce(length(final),0)+coalesce(length(document),0)),0) FROM pages JOIN chapters ON pages.chapter=chapters.id JOIN books ON chapters.book=books.id WHERE books.account=?", (account,)
             ).fetchone()[0]
         return dict(books=list(books.values()), bytes=used, queue=list(queue))
+
+    def translation_info(self, book, account):
+        chapters = {}
+        with self.db() as db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM books WHERE id=? AND account=?", (book, account)).fetchone():
+                raise RequestError("Manga not found.", 404)
+            rows = db.execute("""SELECT c.id,c.title,p.translated_with,p.final IS NOT NULL AS ready
+                                 FROM chapters c JOIN pages p ON p.chapter=c.id
+                                 WHERE c.book=? ORDER BY c.rowid,p.rowid""", (book,))
+            for row in rows:
+                chapter = chapters.setdefault(row["id"], dict(title=row["title"], groups=[]))
+                saved = json.loads(row["translated_with"]) if row["translated_with"] else None
+                settings = None
+                if saved is not None:
+                    settings = {key: saved.get(key) for key in
+                                ("source_language", "reconstruction_policy", "removal_policy", "local_model")}
+                    settings["translation_model"] = saved.get("translation_model", "local")
+                groups = chapter["groups"]
+                number = groups[-1]["last"] + 1 if groups else 1
+                if groups and groups[-1]["settings"] == settings and groups[-1]["ready"] == row["ready"]:
+                    groups[-1]["last"] = number
+                else:
+                    groups.append(dict(first=number, last=number, ready=bool(row["ready"]), settings=settings))
+        return list(chapters.values())
 
     def settings(self, supplied, account="owner"):
         settings = options(supplied, render_enabled=self.app.config.fonts is not None)
@@ -632,7 +665,10 @@ class Library:
                     if exc.status != 404:
                         raise
                     document = None
-                self.finish(row["id"], final, None, reading, width, document)
+                recorded = dict(settings)
+                if settings.get("translation_model", "local") == "local":
+                    recorded["local_model"] = self.app.config.model
+                self.finish(row["id"], final, None, reading, width, document, recorded)
             except Exception as exc:
                 message = str(exc)
                 settings = json.loads(row['options'])
@@ -640,7 +676,7 @@ class Library:
                     message = "The local translator stopped responding. Check the previous request on the model server before retrying."
                 self.finish(row["id"], None, message)
 
-    def finish(self, page, final, error, reading=None, width=None, document=None):
+    def finish(self, page, final, error, reading=None, width=None, document=None, recorded=None):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if final is not None:
@@ -655,8 +691,10 @@ class Library:
                 self.check_capacity(db, max(0, size - previous[0]))
             db.execute(
                 "UPDATE pages SET status=?,error=?,final=coalesce(?,final),reading=CASE WHEN ? THEN ? ELSE reading END, "
+                "translated_with=CASE WHEN ? THEN ? ELSE translated_with END, "
                 "document=CASE WHEN ? THEN ? ELSE document END,reading_width=CASE WHEN ? THEN ? ELSE reading_width END,updated=updated+1 WHERE id=? AND status='running'",
-                ("ready" if final else "failed", error, final, final is not None, reading, final is not None, document, final is not None, width, page),
+                ("ready" if final else "failed", error, final, final is not None, reading, final is not None, json.dumps(recorded) if recorded is not None else None,
+                 final is not None, document, final is not None, width, page),
             )
             if final is not None:
                 self.check_capacity(db, 0)

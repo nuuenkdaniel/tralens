@@ -101,6 +101,8 @@ class ReaderHandler(Handler):
                 self.json(200, self.server.library.import_result(self.account, match[1]))
             elif path == "/api/library":
                 self.json(200, self.server.library.catalog(self.account))
+            elif match := re.fullmatch(f"/api/library/books/({ID})/translation-info", path):
+                self.json(200, self.server.library.translation_info(match[1], self.account))
             elif match := re.fullmatch(f"/api/library/pages/({ID})/transcript", path):
                 self.json(200, self.server.library.transcript(match[1], self.account))
             elif match := re.fullmatch(

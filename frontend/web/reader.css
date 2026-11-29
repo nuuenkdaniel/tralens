@@ -771,7 +771,10 @@ dialog::backdrop {
   min-height: 260px;
 }
 .wipe {
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
+}
+.zoomed .wipe {
+  touch-action: manipulation;
 }
 
 .wipe::after {
@@ -975,7 +978,26 @@ select:hover:not(:disabled) {
 .choices input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; }
 .choices input:disabled { cursor: default; }
 .choices input:disabled + span { color: var(--muted); border-style: dashed; }
-.tools #search { min-width: min(100%, 14rem); }
+.library-search {
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 16rem;
+  min-width: 0;
+  gap: .5rem;
+}
+.library-search #search { min-width: 0; }
+.offline-filter {
+  border-radius: 999px;
+  padding-inline: .85rem;
+  font-size: .9rem;
+  min-height: 44px;
+}
+.offline-filter[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+.shelf-empty { grid-column: 1 / -1; }
 .offline-library [hidden] { display: none; }
 .offline-reader footer { flex-wrap: nowrap; }
 .offline-reader footer .offline-progress { min-width: 0; flex: 1; display: grid; gap: 0; text-align: center; font-variant-numeric: tabular-nums; }
@@ -1039,3 +1061,16 @@ select:hover:not(:disabled) {
   max-height: none;
   margin: 0 auto;
 }
+
+.translation-info section + section {
+  margin-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+.translation-info h3, .translation-info dd { overflow-wrap: anywhere; }
+.translation-info dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .35rem 1rem;
+}
+.translation-info dt { color: var(--muted); }
+.translation-info dd { margin: 0; }
