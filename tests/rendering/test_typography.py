@@ -57,6 +57,42 @@ class TypographyTests(unittest.TestCase):
         blocked[y:y+first.height,x:x+first.width] |= alpha
         self.assertIsNone(source_centered_lettering(*args,blocked,style))
 
+    def test_crowded_outlined_sounds_keep_angle_wording_and_minimum_type_size(self):
+        from tralens.rendering.outlined_sound_cleanup import pack_parallel_sounds
+
+        width, height = 250, 140
+        page = Image.new('RGB', (width, height), '#aa7351')
+        draw = ImageDraw.Draw(page)
+        draw.rectangle((0, 0, width, 14), fill='white')
+        detections, active, rows = [], [], []
+        for i, (x, y) in enumerate(((22, 45), (85, 48), (150, 45), (48, 93), (128, 95))):
+            polygon = [[x, y], [x+56, y-19], [x+61, y], [x+5, y+19]]
+            detections.append({'source_id': i, 'polygon': polygon})
+            active.append((i, {'text': 'TAP TAP'}, 'motif', {i}))
+            rows.append({'source_rotation': 19})
+            for offset in (4, 20, 36, 52):
+                gx, gy = x+offset, y-offset//3
+                draw.rectangle((gx, gy, gx+7, gy+12), fill='white', outline='black', width=2)
+        blocked = np.zeros((height, width), bool)
+        blocked[:16] = True
+        blocked[50:75, 84:90] = True
+        def run():
+            return pack_parallel_sounds(np.asarray(page), detections, active, rows, blocked,
+                (0, 0, width, height), lambda _: (self.data, self.coverage), self.style, 19, scale=.70)
+        placements = run()
+        self.assertIsNotNone(placements)
+        occupied = blocked.copy()
+        for i, (layer, (x, y), proof) in placements.items():
+            self.assertEqual(proof['draw_text'].replace('\n', ''), active[i][1]['text'])
+            self.assertEqual(proof['size'], self.style['min_size'])
+            self.assertEqual(proof['source_rotation'], 19)
+            ink = np.asarray(layer.getchannel('A')) != 0
+            area = occupied[y:y+layer.height, x:x+layer.width]
+            self.assertFalse((ink & area).any())
+            area |= ink
+        blocked[:] = True
+        self.assertIsNone(run())
+
     def test_stutter_prefix_stays_with_its_word_and_ordinary_compounds_can_break(self):
         self.assertEqual(n.break_positions('N-no.'),[0,5])
         self.assertNotIn(3,n.break_positions("Th-that's new."))
