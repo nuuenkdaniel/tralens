@@ -1061,3 +1061,16 @@ select:hover:not(:disabled) {
   max-height: none;
   margin: 0 auto;
 }
+
+.translation-info section + section {
+  margin-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+.translation-info h3, .translation-info dd { overflow-wrap: anywhere; }
+.translation-info dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .35rem 1rem;
+}
+.translation-info dt { color: var(--muted); }
+.translation-info dd { margin: 0; }
