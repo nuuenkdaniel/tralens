@@ -31,6 +31,31 @@ class BalloonExpansion(unittest.TestCase):
         with patch.object(natural, 'layout', side_effect=ValueError('no fit')):
             return self.finish()
 
+    def test_removal_preserves_painted_edge_and_cleans_touching_letter(self):
+        art = np.asarray(self.page)
+        crop = art.copy()
+        ink = np.zeros(crop.shape[:2], bool)
+        ink[66:69, 38:46] = True
+        ink[62:72, 44:47] = True
+        ink[55:64, 60:64] = True
+        ink &= (art == 255).all(axis=2)
+        crop[ink] = 22
+        source = np.zeros_like(ink)
+        source[55:74, 37:120] = True
+        mask = np.zeros_like(ink)
+        mask[52:77, 34:95] = True
+        trim, tone = balloon_expansion.printed_paper_mask(crop, source, mask)
+        crop[trim] = tone
+        np.testing.assert_array_equal(crop, art)
+        for marked in ('border', 'colored ink'):
+            alternate = self.page.copy()
+            draw = ImageDraw.Draw(alternate)
+            if marked == 'border':
+                draw.ellipse((38, 32, 157, 101), outline='black', width=3)
+            else:
+                draw.rectangle((60, 55, 64, 61), fill='crimson')
+            self.assertIsNone(balloon_expansion.printed_paper_mask(np.asarray(alternate), source, mask))
+
     def test_rewrap_uses_original_paper_and_type_size_first(self):
         layer, proof = self.finish()
         self.assertEqual(proof['balloon_backing'], 'rewrapped_inside')

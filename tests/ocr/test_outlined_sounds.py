@@ -396,6 +396,24 @@ class OutlinedSoundTests(unittest.TestCase):
         self.assertFalse(mask[:20].any())
         self.assertFalse(outlined_sound_cleanup.joint_mask(rgb,owned & False,protected,(0,0,220,100)).any())
 
+    def test_only_completes_small_unprotected_remainders_on_neutral_ink(self):
+        pixels = np.full((58, 110, 3), (183, 149, 104), np.uint8)
+        mask = np.zeros(pixels.shape[:2], bool)
+        protected = np.zeros_like(mask)
+        for x in (8, 32, 56, 80):
+            pixels[10:40, x:x+10] = 12
+            mask[10:40, x:x+10] = True
+            mask[20:25, x:x+2] = False
+        protected[20, 32] = True
+        mask[20:30, 56:60] = False
+        pixels[10:40, 80:90] = (50, 12, 16)
+        pixels[20:25, 3:5] = 12
+        original = mask.copy()
+        result = outlined_sound_cleanup.complete_rims(pixels, mask, protected)
+        expected = original.copy()
+        expected[20:25, 8:10] = True
+        self.assertTrue(np.array_equal(result, expected))
+
     def test_classical_joint_repair_preserves_gutter_and_unmasked_art(self):
         rgb = np.full((100,160,3), (202,146,72), np.uint8)
         rgb[60:75] = 255

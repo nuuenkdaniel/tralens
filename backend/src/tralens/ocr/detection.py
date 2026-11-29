@@ -228,6 +228,10 @@ class OCR(GroupingMixin, ReviewMixin):
             if image is not None and language in ("zh", "ko"):
                 from .mixed_script import reread_lettering
                 reread_lettering(image, text_boxes, language, self.paddle_provenance["settings"])
+            if propose_units and image is not None and media == MediaType.MANGA:
+                from .turned_print import confirm
+                pipeline = getattr(getattr(self, 'ocr', None), 'paddlex_pipeline', None)
+                confirm(image, text_boxes, getattr(pipeline, 'text_rec_model', None))
             self.review_boxes(text_boxes, image, media_type=media)
             if propose_units and identity.get("profile") == "v6_medium" and getattr(self,"source_language","ja") == "ja":
                 self._short_reading_alternates(image,text_boxes)

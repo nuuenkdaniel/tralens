@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 from . import natural as n
 from . import preparation as p
 from .review import CSP
-from . import typography
+from . import typography, orientation
 from . import replacement_confidence as rc
 
 
@@ -367,7 +367,7 @@ def derive_plan(rgb, detections, member_ids, *, context=None):
 
 def implementation_hash():
     return n.revision({name: n.digest(n.read_explicit(Path(__file__).parent.resolve()/name, 256*1024))
-                       for name in ('automatic.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
+                       for name in ('automatic.py', 'orientation.py', '../ocr/turned_print.py', 'document.py', '../ocr/printed_page.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
 
 
 def _report_html(report):
@@ -710,6 +710,15 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             from ..ocr import sound_readings
             from ..translation.rendition import impact_sound
             source_lines = [d for d in raw if d['source_id'] in unit.member_ids]
+            angle = orientation.source_angle(source_lines)
+            crop_reading = crop_records.get(unit.unit_id, {})
+            if (crop_reading.get('view_policy') == 'sideways_outlined_katakana_v1'
+                    and binding.get('reread_selected_revision') and len(source_lines) == 1):
+                from ..ocr.sideways_sound import matches
+                if matches(crop_reading):
+                    angle = 70.0  # Agreement after deskewing the source by -60, -70 and -75 degrees.
+            if angle:
+                row['source_rotation'] = angle
             source_word = next((v.text for v in unit.readings if v.revision==binding.get('reread_selected_revision')),
                                unit.selected.text)
             if (len(source_lines)==1 and (impact_sound(source_word) or sound_readings.repeat(source_word)
@@ -833,6 +842,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             if confidence_settings is not None:
                 reason = rc.layout_rejection(provenance, min_size)
                 check(reason is None, 'replacement_layout_confidence', reason)
+            if row.get('source_rotation'):
+                layer, provenance = orientation.within(layer, provenance, row['source_rotation'], np.asarray(content) != 0)
             content_masks[index] = content.convert('1')
             provenance['typography']['content_mask_artifact'] = f'unit-{index:03d}-content-mask.png'
             box = layer.getchannel('A').getbbox()
@@ -1004,6 +1015,9 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                             and len(row['binding']['member_ids'])>=2 and len(row['binding']['text'].split())>=2):
                         layer,provenance,content = best_effort.inset_retained_ink(layer,provenance,content,
                             plate_pixels,font_data,coverage,fallback_style,fallback_work)
+                    if row.get('source_rotation'):
+                        layer, provenance = orientation.within(layer, provenance, row['source_rotation'],
+                            (np.asarray(content) != 0) & ~reserved)
                     box = layer.getchannel('A').getbbox()
                     check(box is not None, 'empty_alpha', 'best-effort text has no raster alpha')
                     alpha = np.asarray(layer.getchannel('A')) != 0
@@ -1114,6 +1128,9 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                     attempt['typesetting'] = 'measured_boundary_margin_zero_extra_leading'
                 check(rc.layout_rejection(provenance, min_size) is None, 'replacement_layout_confidence',
                       'enclosure lettering must meet the requested minimum')
+                if row.get('source_rotation'):
+                    layer, provenance = orientation.within(layer, provenance, row['source_rotation'],
+                        (np.asarray(content) != 0) & ~reserved)
                 alpha = np.asarray(layer.getchannel('A')) != 0
                 check(alpha.any() and not (alpha & (~plan.layout | plan.obstacles | reserved)).any(),
                       'alpha_containment', 'enclosure text leaves supported original whitespace')
@@ -1193,6 +1210,9 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 layer, provenance, content = typography.layout_dialogue(row['binding']['text'], font_data, coverage, mask, style)
                 check(rc.layout_rejection(provenance, min_size) is None, 'replacement_layout_confidence',
                     'localized lettering must meet the requested minimum')
+                if row.get('source_rotation'):
+                    layer,provenance = orientation.within(layer,provenance,row['source_rotation'],
+                        (np.asarray(content)!=0) & ~reserved)
                 alpha = np.asarray(layer.getchannel('A')) != 0
                 check(alpha.any() and not (alpha & (~plan.layout | plan.obstacles | reserved)).any(),
                     'alpha_containment', 'localized lettering leaves supported original space')
@@ -1287,6 +1307,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             report['units'],clean,text,composite,erase_union,layout_union,recovery_artifacts,report['reconstruction_summary'] = aggressive.recover(
                 rgb,source,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,
                 backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
+                inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
+                    if reconstruction_policy == 'auto' else (),
                 probability=text_mask.raw if text_mask is not None else None,extents=extents)
         except reconstruction.BindingError:
             raise
@@ -1459,6 +1481,18 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             layer = Image.new('RGBA', rgb.size)
             layer.paste(tiles[i][0], tiles[i][1])
             png(f'unit-{i:03d}-text.png', layer)
+    if (enforce_min_size and visibility_policy == 'always-show' and removal_policy == 'aggressive'
+            and confidence_settings is None and max_units is None):
+        from .document import reader_document
+        document = reader_document(rgb,raw,report['units'],*faces.primary,min_size)
+        if document is not None:
+            article,order = document
+            stream = BytesIO()
+            article.save(stream,format='PNG')
+            # Reserve the existing review and manifest budgets before admitting this optional image.
+            if total+stream.tell() <= 116*1024*1024 and sum(not k.startswith('recovery-') for k in blobs) <= MAX_ARTIFACTS-3:
+                add('reading.png',stream.getvalue())
+                report['reading_image'] = {'file':'reading.png','height':article.height,'unit_ids':order}
     # Specimen metadata is part of the exact deterministic output revision too.
     report['job_revision'] = n.revision({k: v for k, v in report.items() if k not in ('job_revision', 'artifacts')})
     page = _report_html(report)

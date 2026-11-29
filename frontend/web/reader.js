@@ -70,8 +70,9 @@ const url = (p, which, suffix = "") =>
   p.id +
   "/" +
   which + suffix +
-  (which === "translated" ? "?v=" + p.updated : "");
+  (which !== "original" ? "?v=" + p.updated : "");
 const best = (p) => url(p, p.ready ? "translated" : "original");
+const comparisonImage = (p) => url(p, p.reflow ? "aligned" : "translated");
 const thumbnail = (p) => url(p, p.ready ? "translated" : "original", "/thumbnail");
 const readURL = (b, p) => "#read/" + b.id + "/" + p.id;
 const lastPage = (b) =>
@@ -588,17 +589,18 @@ function pageImage(p, mode) {
   const columns = prefs.layout === "spread" || (view === "compare" && prefs.comparison === "side") ? 2 : 1;
   const width = Math.min(innerWidth / columns, prefs.fit === "width" ? Infinity : innerHeight * p.width / p.height, p.width);
   const reading = mode !== "original" && p.has_text;
-  const tapToRead = reading && view !== "compare" && (p.reading_width < 0 || width < p.reading_width);
+  const documentPage = p.reflow && mode !== "original" && view !== "compare";
+  const tapToRead = reading && !documentPage && view !== "compare" && (p.reading_width < 0 || width < p.reading_width);
   const translated = mode !== "original" && p.ready;
   return (
     '<div class="imagebox" data-page="' +
     p.id +
-    '"' + (tapToRead ? ' data-reading-fallback' : '') + '><img class="page-image" ' +
-    (p.width && p.height
+    '"' + (documentPage ? ' data-document' : '') + (tapToRead ? ' data-reading-fallback' : '') + '><img class="page-image" ' +
+    (!documentPage && p.width && p.height
       ? 'width="' + p.width + '" height="' + p.height + '" '
       : "") +
     'src="' +
-    (translated ? best(p) : url(p, "original")) +
+    (translated ? (view === "compare" ? comparisonImage(p) : best(p)) : url(p, "original")) +
     '" alt="' +
     esc(p.name) +
     " · " +
@@ -644,7 +646,7 @@ function reader(b, c, p) {
   else if (compare)
     content =
       '<div class="wipe"><img class="page-image" src="' +
-      best(p) +
+      comparisonImage(p) +
       '" alt="Translated"><img class="page-image overlay" src="' +
       url(p, "original") +
       '" alt="Original"><input id="wipe" type="range" value="50" aria-label="Original and translated divider"></div>';
@@ -767,7 +769,7 @@ function prepareNext(book, chapter, page, canvas) {
   const nextChapter = index < chapter.pages.length ? chapter : book.chapters[book.chapters.indexOf(chapter) + 1];
   const start = nextChapter === chapter ? index : 0;
   const next = nextChapter?.pages.slice(start, start + step) || [];
-  const sources = next.flatMap(p => view === "compare" && p.ready ? [best(p), url(p, "original")] :
+  const sources = next.flatMap(p => view === "compare" && p.ready ? [comparisonImage(p), url(p, "original")] :
     [view === "original" ? url(p, "original") : best(p)]);
   keepPrepared(sources);
   const visible = [...canvas.querySelectorAll(".page-image")];

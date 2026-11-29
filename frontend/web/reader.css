@@ -1022,3 +1022,20 @@ select:hover:not(:disabled) {
   .hdr a[href="#queue"] span, .hdr [data-action="offline-library"] span { display: none; }
   .hdr a[href="#queue"], .hdr [data-action="offline-library"] { width: 48px; padding-inline: 0; }
 }
+
+.imagebox[data-document] {
+  width: 100%;
+  align-self: flex-start;
+}
+.imagebox[data-document] .page-image {
+  width: min(100%, 1000px);
+  max-height: none;
+}
+.offline-canvas:has(img.long-page) {
+  display: block;
+}
+.offline-canvas img.long-page {
+  width: min(100%, 1000px);
+  max-height: none;
+  margin: 0 auto;
+}

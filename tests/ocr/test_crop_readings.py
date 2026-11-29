@@ -370,3 +370,29 @@ class CropReadings(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class SpacedHanjaTests(unittest.TestCase):
+    def test_individual_glyphs_require_agreement_with_the_whole_line_and_clear_gaps(self):
+        import numpy as np
+        from tralens.ocr.mixed_script import recover_spaced_hanja
+        from tralens.ocr.types import Text_Box
+
+        image = np.full((140, 52, 3), 255, np.uint8)
+        boxes = []
+        for index, y in enumerate((10, 56, 102)):
+            image[y+2:y+18, 13:16] = 45
+            image[y+2:y+5, 13:29] = 45
+            boxes.append(Text_Box(index, .1, [(10,y), (32,y), (32,y+21), (10,y+21)], ''))
+
+        reader = Mock()
+        def recognize(line, page):
+            current = deepcopy(boxes)
+            reader.predict.return_value = [dict(rec_text=g, rec_score=.99) for g in ('甲','乙','丙',line)]
+            recover_spaced_hanja(page, current, lambda _: reader)
+            return [b.text for b in current]
+
+        self.assertEqual(recognize('甲乙丙', image), ['甲', '乙', '丙'])
+        self.assertEqual(recognize('甲乙丁', image), ['', '', ''])
+        image[44:46, :] = 0
+        self.assertEqual(recognize('甲乙丙', image), ['', '', ''])

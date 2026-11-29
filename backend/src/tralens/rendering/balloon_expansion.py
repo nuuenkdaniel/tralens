@@ -10,6 +10,44 @@ def disk(radius):
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
 
 
+def printed_paper_mask(crop, source, mask):
+    """Trim a removal mask to a borderless white balloon on colored artwork."""
+    if mask.size > 1_048_576 or not source.any():
+        return None
+    white = crop.min(axis=2) >= 245
+    if white[source].mean() < .60:
+        return None
+    _, labels = cv2.connectedComponents(np.uint8(white), connectivity=4)
+    hits = np.bincount(labels[source])
+    hits[0] = 0
+    owner = hits.argmax()
+    if hits[owner] < .60 * source.sum():
+        return None
+    body = np.uint8(labels == owner)
+    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    surface = cv2.drawContours(np.zeros_like(body), contours, -1, 1, -1) != 0
+    spill = mask & ~surface
+    if not spill.any() or (~surface[source]).mean() > .06:
+        return None
+    chroma = np.ptp(crop, axis=2)
+    rim = (cv2.dilate(np.uint8(surface), disk(5)) != 0) & ~surface
+    if (np.mean(chroma[rim] > 30) < .72 or (chroma[mask & surface] > 45).any()
+            or np.mean(crop[rim].max(axis=1) < 100) > .12):
+        return None
+    # A black glyph can touch the paper edge and open a hole in the
+    # contour. Recover neutral strokes only on the interior side of its hull.
+    hull = cv2.convexHull(contours[0])
+    envelope = cv2.fillConvexPoly(np.zeros_like(body), hull, 1) != 0
+    near = cv2.dilate(body, disk(7)) != 0
+    trim = mask & (surface | (near & envelope & (chroma <= 32)))
+    if not trim.any() or np.array_equal(trim, mask):
+        return None
+    tone = np.median(crop[(body != 0) & source], axis=0).astype(np.uint8)
+    if tone.min() < 250:
+        return None
+    return trim, tone
+
+
 def finish(clean, source, blocked, layer, proof, font, coverage):
     """Try the existing paper first. Any growth is a backing below the English."""
     if source.size > 1_048_576:

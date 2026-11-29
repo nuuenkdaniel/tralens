@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import natural as n, preparation as p, aggressive, typography, source_support, source_extents, reconstruction as rec
+from . import orientation, natural as n, preparation as p, aggressive, typography, source_support, source_extents, reconstruction as rec
 
 
 POLICY = 'source_centered_atomic_replacement_v8'
@@ -765,6 +765,9 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                             frame,overlay_blocked,{**style,'fill':[255-surface]*3,'outline_fill':[surface]*3},outline=2)
                         outlined=True
                         entry['placed_over_prior_cleanup']=True
+            if row.get('source_rotation') and not proof.get('printed_rotation'):
+                layer,xy,proof = orientation.turn(layer,xy,proof,row['source_rotation'],~blocked,
+                                                   padding=6,solid=True)
             px,py=xy;px+=ax;py+=ay;h,w=layer.height,layer.width
             landing = plate[py:py+h,px:px+w].copy()
             # Evaluate the backing against the proposed cleanplate, including any

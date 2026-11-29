@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image,ImageDraw
 
 from . import natural as n, preparation as p, typography
-from . import reconstruction as rec, source_support, source_extents
+from . import reconstruction as rec, source_support, source_extents, orientation
 
 
 POLICY='crop_local_aggressive_v10_corroborated_extents'
@@ -403,6 +403,70 @@ def restore_repeated_detail(crop, mask, protected, candidate):
     return candidate
 
 
+def restore_thin_gaps(crop, mask, protected, candidate):
+    """Continue a measured surface across short gaps in classical inpainting."""
+    y, x = np.nonzero(mask)
+    if not len(y) or len(y) > 32_000:
+        return
+    height, width = mask.shape
+    interior = (x >= 8) & (y >= 8) & (x < width-8) & (y < height-8) & ~protected[y, x]
+    y, x = y[interior], x[interior]
+    if not len(y):
+        return
+    low = np.full((len(y), 3), 255, np.int16)
+    high = np.zeros_like(low)
+    votes = np.zeros(len(y), np.uint8)
+    for dy, dx in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        valid = np.ones(len(y), bool)
+        ends = []
+        for sign in (-1, 1):
+            sy, sx = sign * dy, sign * dx
+            distance = np.zeros(len(y), np.int16)
+            for step in range(1, 7):
+                yy, xx = y + step*sy, x + step*sx
+                searching = distance == 0
+                valid &= ~(searching & protected[yy, xx])
+                distance[searching & ~mask[yy, xx]] = step
+            yy, xx = y + distance*sy, x + distance*sx
+            color = crop[yy, xx].astype(np.int16)
+            valid &= distance != 0
+            # A lone matching pixel can be noise or a second glyph.
+            for offset in (1, 2):
+                row, col = yy + offset*sy, xx + offset*sx
+                valid &= ~(mask[row, col] | protected[row, col])
+                valid &= (np.abs(crop[row, col] - color) <= 5).all(axis=1)
+            ends.append(color)
+        left, right = ends
+        valid &= (np.abs(left - right) <= 5).all(axis=1)
+        average = (left + right + 1) // 2
+        low[valid] = np.minimum(low[valid], average[valid])
+        high[valid] = np.maximum(high[valid], average[valid])
+        votes += valid
+
+    # Conflicting directions often indicate a junction. A large departure
+    # from the classical estimate needs support from a second direction.
+    level = (low + high + 1) // 2
+    delta = np.abs(level - candidate[y, x]).max(axis=1)
+    accepted = ((votes > 0) & ((high-low) <= 5).all(axis=1)
+                & (delta <= np.where(votes >= 2, 120, 65)))
+    if not accepted.any():
+        return
+    y, x, level = y[accepted], x[accepted], level[accepted]
+    # A soft shadow may cross the reliable donors obliquely. Keep some of
+    # the original estimate where the surrounding art has a narrow tonal range.
+    top, left = y.min()-3, x.min()-3
+    box = np.s_[top:y.max()+4, left:x.max()+4]
+    hidden = mask[box] | protected[box]
+    patch = crop[box]
+    kernel = np.ones((7, 7), np.uint8)
+    minimum = cv2.erode(np.where(hidden[:,:,None], np.uint8(255), patch), kernel)[y-top,x-left]
+    maximum = cv2.dilate(np.where(hidden[:,:,None], np.uint8(0), patch), kernel)[y-top,x-left]
+    contrast = (maximum.astype(np.int16) - minimum).max(axis=1)
+    soft = (contrast > 6) & (contrast < 55)
+    level[soft] = (level[soft] + candidate[y[soft], x[soft]] + 1) // 2
+    candidate[y, x] = level
+
+
 def cheap(crop,mask,protected,paper_aside=False):
     ring=p.dilate(mask,4)&~p.dilate(mask,1)&~protected
     samples=crop[ring]
@@ -453,6 +517,7 @@ def cheap(crop,mask,protected,paper_aside=False):
                           normalize=False, borderType=cv2.BORDER_CONSTANT)
     flat = mask & (count >= 16) & (minimum == maximum).all(axis=2) & ~p.dilate(protected, 2)
     candidate[flat] = minimum[flat]
+    restore_thin_gaps(crop, mask, protected, candidate)
     return restore_repeated_detail(crop, mask, protected, candidate), 'classical_telea_unverified'
 
 
@@ -866,7 +931,7 @@ def terminal_kana_mask(crop, bounds, detection):
     return mask
 
 
-def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None):
+def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=()):
     """Independent bounded pass; native successes are retained, then visibility runs.
 
     Every region gets one cheap attempt before any retry. Learned quota is separate
@@ -905,7 +970,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry['reason']='region_budget';summary['budget_exclusions']+=1;continue
         try:
             extent=extents.get(row['unit_id'])
-            bounds,own,protected=geometry.local(row['binding']['member_ids'],reserved,source_priority=True,margin=80,
+            ids = row['binding']['member_ids']
+            margin = 80
+            spaced_label = all(geometry.raw[(type(m).__name__,m)].get('ocr_metadata',{}).get('spaced_hanja') for m in ids)
+            if 'readability_floor' in style and spaced_label:
+                # A vertical byline can be one glyph wide. Give the English name space
+                # to clear surrounding rules at the chosen reader font size.
+                margin = min(192, max(margin, 6 * style['readability_floor']))
+            bounds,own,protected=geometry.local(ids,reserved,source_priority=True,margin=margin,
                 cleanup_polygon=extent['polygon'] if extent else None)
             x,y,r,b=bounds;crop=original[y:b,x:r].copy()
             placement_protected=protected|clearance[y:b,x:r]
@@ -914,7 +986,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 probability=probability[y:b,x:r] if probability is not None else None)
             handwriting = None
             extended_strokes = None
-            ids = row['binding']['member_ids']
+            if row['unit_id'] in inline_captions and probability is not None and ladder:
+                from .printed_contours import caption_initial
+                cap = caption_initial(crop,(x,y),probability[y:b,x:r],
+                                      [geometry.raw[(type(m).__name__,m)] for m in ids],protected,ladder[0][1])
+                if cap is not None:
+                    predicted = cap
+                    ladder = [('measured_caption_ink', cap)] * 2
+                    evidence['caption_ink_pixels'] = int(cap.sum())
             hollow_inference = None
             if probability is not None and all(geometry.raw[(type(m).__name__,m)].get('reason')
                     == 'corroborated_repeated_effect' for m in ids):
@@ -1529,6 +1608,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     else:
                         content = frame
                         entry['placement_frame'] = 'stacked_painted_label'
+            if len(ids) == 1 and 'isolated_hanja' in geometry.raw[(type(ids[0]).__name__,ids[0])].get('ocr_metadata', {}):
+                core, border = source_support.isolated_printed_strokes(crop, own, protected)
+                if core.any():
+                    predicted = core
+                    ladder = [('isolated_printed_strokes', p.dilate(core, pad) & ~border & ~protected)
+                              for pad in (2, 3)]
+                    hollow_inference = None
+                    evidence['isolated_printed_strokes'] = int(core.sum())
             entry.update(bounds=bounds,layout=proof,mask_evidence=evidence)
             artifacts[f'recovery-{i:03d}-original.png']=Image.fromarray(crop)
             artifacts[f'recovery-{i:03d}-lettering-evidence.png']=Image.fromarray(predicted.astype(np.uint8)*255)
@@ -1536,7 +1623,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             source_box = cv2.boundingRect(own.astype(np.uint8))
             vertical_label = (len(ids)==1 and source_box[3]>1.3*source_box[2]
                               and re.fullmatch(r'[一-鿿々]{1,4}', geometry.raw[(type(ids[0]).__name__,ids[0])].get('text','')))
-            jobs.append({'i':i,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
+            jobs.append({'i':i,'spaced_label':spaced_label,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
                 'ladder':ladder,'layer':layer,'proof':proof,'best':None,'retry':False,
                 'wrapped_aside':wrapped_aside,'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
                 'outlined':outlined is not None,'continuations':continuations,'extended_strokes':extended_strokes,
@@ -1572,6 +1659,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # surviving speed line so its original white pixels stay sharp.
                 candidate=cv2.inpaint(crop,np.uint8(inference),3,cv2.INPAINT_TELEA)
                 method='local_painted_strokes'
+            if name == 'measured_caption_ink':
+                # Continue the pale paper through lettering, committing only the measured strokes.
+                surround = p.dilate(mask,4) & ~mask & ~protected
+                paper = crop[surround & (crop.min(axis=2) > 210)]
+                if len(paper) >= 32:
+                    candidate = crop.copy()
+                    candidate[mask] = np.median(paper,axis=0)
+                    method = 'local_painted_strokes'
             if name == 'measured_title_outlines':
                 candidate = crop.copy()
                 candidate[mask] = 255
@@ -1638,6 +1733,17 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     if not ((np.asarray(trial.getchannel('A'))!=0) & ~room).any():
                         job['layer'],job['proof'] = trial,metrics
                         entry.update(layout=metrics,placement_frame='restored_wrapped_aside')
+            paper = None
+            if (method == 'classical_telea_unverified' and backend is not None
+                    and backend.config.get('backend') == 'auto' and not row.get('effect_style')):
+                from . import balloon_expansion
+                paper = balloon_expansion.printed_paper_mask(crop, job['own'], mask)
+                if paper is not None:
+                    mask, tone = paper
+                    candidate = crop.copy()
+                    candidate[mask] = tone
+                    inference, context = mask, None
+                    method = 'dominant_surface_fill'
             selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(backend,crop,inference)
             req=rec.request(source,row['binding'],job['bounds'],crop,inference,mask,protected,attempt=round_index,
                 model=rec.model_identity(selected.config) if selected else None)
@@ -1647,6 +1753,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             artifacts[prefix+'-commit-mask.png']=Image.fromarray(mask.astype(np.uint8)*255)
             artifacts[prefix+'-protected-mask.png']=Image.fromarray(protected.astype(np.uint8)*255)
             attempt={'mask':name,'request_revision':req['revision'],'method':method,'status':'candidate'}
+            if paper is not None:
+                attempt['trimmed_to_balloon_paper'] = True
             if context is not None:attempt['inference_context']=context
             cheap_signals=assess(crop,candidate,mask,job['predicted'],protected)
             defer_learned=round_index==0 and cheap_signals['outer_residual_pixels']>0
@@ -2042,8 +2150,19 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             try:
                 target = row['binding']['text']
                 n.validate_text(target,coverage)
-                layer,metrics = letters(candidate,(sx,sy,sx+sw,sy+sh),job['protected'] | blocked,
-                                        target,font_data,style)
+                lettering = {**style, 'connected_balloon': entry['attempts'][chosen].get('trimmed_to_balloon_paper', False)}
+                frame = (sx,sy,sx+sw,sy+sh)
+                occupied = job['protected'] | blocked
+                if job['spaced_label']:
+                    # Blank paper around a byline often carries a rule and printer's marks.
+                    # Prefer a clear spot for the entire English name.
+                    artwork = p.dilate((candidate.min(2) < 165) & ~job['own'], 2)
+                    try:
+                        layer,metrics = letters(candidate,frame,occupied | artwork,target,font_data,lettering)
+                    except ValueError:
+                        layer,metrics = letters(candidate,frame,occupied,target,font_data,lettering)
+                else:
+                    layer,metrics = letters(candidate,frame,occupied,target,font_data,lettering)
             except ValueError:
                 pass
             else:
@@ -2061,6 +2180,17 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry.update(status='cleanup_candidate_only',reason=entry.get('placement_failure','earlier_output_reserved'),
                 selected_attempt=chosen,method=method,assessment=signals)
             continue
+        if row.get('source_rotation'):
+            paper = ~placement_obstacles(candidate,job['own'])
+            if row.get('effect_style') or row.get('lettering_role') == 'shout':
+                from .replacement import painted_panel_limits
+                fx,fy,fr,fb = painted_panel_limits(job['crop'], (sx,sy,sx+sw,sy+sh))
+                stroke_band = orientation.extended_baseline(job['own'],row['source_rotation'],job['proof']['size'])
+                paper[fy:fb,fx:fr] |= stroke_band[fy:fb,fx:fr]
+            allowed = paper & ~(job['protected'] | blocked)
+            layer,job['proof'] = orientation.within(layer,job['proof'],row['source_rotation'],allowed)
+            local_alpha = np.asarray(layer.getchannel('A')) != 0
+            entry['layout'] = job['proof']
         plate[y:b,x:r][mask]=candidate[mask];erase[y:b,x:r]|=mask;layout[y:b,x:r]|=local_alpha
         new_text.alpha_composite(layer,dest=(x,y));alpha[y:b,x:r]|=local_alpha
         occupied=mask|local_alpha

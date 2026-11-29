@@ -605,3 +605,59 @@ def outlined_word_mask(crop, bounds, metadata, protected):
             mask[tile] = expanded
             return mask & ~protected
         previous = expanded
+
+
+def caption_initial(crop, origin, probability, detections, protected, existing):
+    """Recover a missed initial when recognized neighboring type establishes its ink color."""
+    from .preparation import dilate
+
+    if len(detections) != 2:
+        return None
+    cap, caption = sorted(detections,key=lambda d:min(x for x,_ in d['polygon']))
+    if len(cap['text'].strip()) != 1 or cap['confidence'] < .80 or len(caption['text'].strip()) < 3:
+        return None
+    def polygon(d):
+        mask = np.zeros_like(existing,dtype='uint8')
+        cv2.fillConvexPoly(mask,np.int32(np.array(d['polygon'])-origin),1)
+        return mask != 0
+    inside,adjacent = polygon(cap),polygon(caption)
+    if not inside.any() or np.mean(crop.min(axis=2)[inside] >= 210) < .48:
+        return None
+    colored = (crop.max(axis=2) < 170) & (np.ptp(crop,axis=2) >= 16)
+    samples = colored & adjacent & (probability >= 90) & ~protected
+    if samples.sum() < 32:
+        return None
+    tone = np.median(crop[samples],axis=0)
+    delta = crop.astype('int16')-tone
+    same = colored & (abs(delta).max(axis=2) < 60) & (np.ptp(delta,axis=2) < 23)
+    paper = inside | adjacent
+    core = same & inside
+    if (core.sum() < max(16,.07*inside.sum()) or np.mean(existing[core]) > .20
+            or np.mean(probability[core] >= 77) > .20 or crop.min(2)[paper].mean() < 180):
+        return None
+    # Recover full strokes, including their neutral edges, using the measured
+    # ink as a seed. A component that runs into the illustration stays intact.
+    dark = crop.min(2) < 186
+    _,labels = cv2.connectedComponents(np.uint8(dark))
+    counts = np.bincount(labels.ravel())
+    votes = np.bincount(labels[same & paper],minlength=len(counts))
+    selected = votes >= np.maximum(2,counts*.34)
+    selected[np.unique(labels[~dilate(paper,2) | protected])] = False
+    selected[0] = False
+    strokes = selected[labels]
+    # Neutral darkness can bridge the initial to a differently colored hand or
+    # panel rule. Trace its chromatic core separately before widening the edge.
+    _,color_labels = cv2.connectedComponents(np.uint8(same))
+    cap_ids = np.setdiff1d(np.unique(color_labels[inside]),np.unique(color_labels[~dilate(inside,2) | protected]))
+    initial = np.isin(color_labels,cap_ids[cap_ids != 0]) & inside
+    if initial[core].mean() < .90 or strokes[samples].mean() < .93:
+        return None
+    strokes |= initial | (adjacent & dark & (probability >= 120) & (np.ptp(delta,axis=2) < 52))
+    # Heavily inked centers can scan nearly black. Grow only through nearby
+    # dark pixels compatible with this ink, stopping at a differently colored outline.
+    compatible = paper & dark & (np.ptp(delta,axis=2) < 52) & ~protected
+    for _ in range(5):
+        strokes |= dilate(strokes,1) & compatible
+    # Leave a local guard around unrelated dark contours such as a fingertip
+    # directly below a capital, including their antialiased edge pixels.
+    return dilate(strokes,2) & ~dilate(dark & ~dilate(strokes,1),1) & ~protected

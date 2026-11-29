@@ -6,7 +6,7 @@ import numpy as np
 
 from tralens.ocr.automatic_units import group_slanted_caption_rows, join_chinese_inline
 from tralens.ocr.chapter_language import language_votes
-from tralens.ocr.mixed_script import recover_caption_ends, recover_vertical_hanja
+from tralens.ocr.mixed_script import isolated_ink, recover_caption_ends, recover_isolated_hanja, recover_vertical_hanja
 from tralens.ocr.types import Text_Box, Text_Group
 
 
@@ -26,6 +26,14 @@ class ChapterLanguageTests(unittest.TestCase):
             with self.subTest(shared=shared):
                 votes = language_votes([shared], [korean])
                 self.assertEqual({lang: n for lang, n in votes.items() if n}, expected)
+
+    def test_printed_year_needs_an_explicit_calendar_and_date_context(self):
+        from tralens.translation.rendition import dated_issue_text
+        page = ['中華民國一百一十三年春季號']
+        self.assertEqual(dated_issue_text('113年度研討會',page),'西元2024年度研討會')
+        self.assertEqual(dated_issue_text('經過113年',page),'經過113年')
+        self.assertEqual(dated_issue_text('2024年度研討會',page),'2024年度研討會')
+        self.assertEqual(dated_issue_text('113年度研討會',[]),'113年度研討會')
 
     def test_caption_initials_keep_panel_order_and_respect_borders(self):
         def group(identity, text, x, y, width):
@@ -64,6 +72,31 @@ class ChapterLanguageTests(unittest.TestCase):
                 self.assertEqual(boxes[-1].bbox, (99,22,119,41))
                 recover_caption_ends(image, boxes, lambda _:rec)
                 self.assertEqual(len(boxes), 2)  # Already owned by the first pass.
+
+    def test_single_hanja_recovery_requires_consensus_and_evidence_to_replace_digits(self):
+        image = np.full((70, 190, 3), 255, np.uint8)
+        boxes = []
+        for index, text in enumerate(('', '1', '7')):
+            x = index*60
+            image[10:57,x+16:x+19] = 0
+            image[12:52,x+30:x+34] = 0
+            image[33:36,x+30:x+48] = 0
+            boxes.append(Text_Box(index, .40, [(x,4),(x+53,4),(x+53,61),(x,61)], text))
+        han = Mock()
+        def read(text):
+            return dict(rec_text=text, rec_score=.995)
+        han.predict.side_effect = [[read('福')]*3, [read('福')]*3, [read('福'),read('春'),read('福')]]
+        recover_isolated_hanja(image, boxes, lambda _:han)
+        self.assertEqual([box.text for box in boxes], ['福','福','7'])
+        self.assertEqual(boxes[1].ocr_metadata['isolated_hanja']['previous_text'], '1')
+        lone = [Text_Box(1,.40,boxes[1].poly,'1')]
+        han.predict.side_effect = [[read('福')]*3]
+        recover_isolated_hanja(image, lone, lambda _:han)
+        self.assertEqual(lone[0].text, '1')
+        rules = np.full_like(image,255)
+        for y in (15,31,48):
+            rules[y:y+3,8:45] = 0
+        self.assertIsNone(isolated_ink(rules,boxes[0]))
 
     def test_vertical_korean_suffix_requires_consistent_script_readings(self):
         image = np.full((125,25,3), 255, np.uint8)

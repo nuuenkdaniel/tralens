@@ -89,6 +89,68 @@ class RuntimeTests(unittest.TestCase):
         _, _, units = fixture()
         self.request = TranslationRequest(units, (units[0].unit_id,))
 
+    def test_dictionary_sense_requires_corroborating_same_page_reading(self):
+        source = self.request.units[0]
+        def reading(text, **changes):
+            selected = replace(source.selected, text=text)
+            return replace(source, readings=(selected,), selected_revision=selected.revision, **changes)
+        short = reading('局')
+        request = TranslationRequest((short,), (short.unit_id,), style=Style(source_language='Chinese'))
+        primary = 'bureau; department; situation; chess piece'
+        for context, other_page, answer, expected, calls in (
+                ('調查局', False, 'bureau', 'bureau', 2), ('調查局', False, 'office', primary, 2),
+                ('調查局', False, '', primary, 2), ('調查局', True, 'bureau', primary, 1),
+                ('調查', False, 'bureau', primary, 1), ('局', False, 'bureau', primary, 1)):
+            neighbor = reading(context, unit_id='neighbor', member_ids=('other',), order=('other',),
+                               page_json='{}' if other_page else short.page_json)
+            runtime = Mock()
+            runtime.generate.side_effect = [primary, json.dumps({'sense':answer})]
+            engine = PreviewTranslator(runtime, model='translategemma:27b', profile=TRANSLATEGEMMA,
+                page_context=True, single_rendition=True, terminology_units=(short, neighbor))
+            result = engine.translate(request)
+            with self.subTest(context=context, other_page=other_page, answer=answer):
+                self.assertEqual(result.translations, ((short.unit_id, expected),))
+                self.assertEqual(runtime.generate.call_count, calls)
+                if calls == 2:
+                    metadata = json.loads(result.execution_metadata_json)
+                    self.assertNotIn('no_context_or_images', metadata['reduced_capabilities'])
+                    self.assertFalse(metadata['images_supplied'])
+
+    def test_recovered_inscription_can_resolve_a_gloss_from_its_own_image(self):
+        unit = self.request.units[0]
+        native = json.loads(unit.selected.evidence_json)
+        meta = json.loads(native[0]['metadata_json'])
+        meta['isolated_hanja'] = {'previous_text':'', 'previous_confidence':0}
+        native[0]['metadata_json'] = json.dumps(meta)
+        reading = replace(unit.selected, text='福', evidence_json=canonical(native))
+        unit = replace(unit, readings=(reading,), selected_revision=reading.revision)
+        request = TranslationRequest((unit,), (unit.unit_id,), style=Style(source_language='Korean'))
+        runtime = Mock()
+        runtime.generate.side_effect = ['Fortune; luck; blessing.', '{"sense":"luck"}']
+        crop = Mock(return_value=(b'crop', (0,0,10,10), ''))
+        result = PreviewTranslator(runtime, model='translategemma:27b', profile=TRANSLATEGEMMA, page_context=True,
+            single_rendition=True, terminology_units=(unit,), context_crop=crop).translate(request)
+        self.assertEqual(result.translations, ((unit.unit_id, 'luck'),))
+        self.assertEqual(runtime.generate.call_args.kwargs['payload']['messages'][0]['images'],
+                         [base64.b64encode(b'crop').decode('ascii')])
+        self.assertTrue(json.loads(result.execution_metadata_json)['images_supplied'])
+
+    def test_contrastive_negative_isolated_from_unrelated_page_details(self):
+        unit = self.request.units[0]
+        for text, isolated in (('そんなことだけはしたくない。', True), ('これだけは誰にも言わないで。', False)):
+            target = replace(unit.selected, text=text)
+            unit = replace(unit, readings=(target,), selected_revision=target.revision)
+            reading = replace(target, text='古いコンピュータ')
+            neighbor = replace(unit, unit_id='neighbor', readings=(reading,), selected_revision=reading.revision)
+            runtime = Mock()
+            runtime.generate.return_value = 'A line.'
+            engine = PreviewTranslator(runtime, model='translategemma:27b', profile=TRANSLATEGEMMA,
+                page_context=True, single_rendition=True, terminology_units=(unit, neighbor))
+            engine.translate(TranslationRequest((unit,), (unit.unit_id,)))
+            message = runtime.generate.call_args_list[0].kwargs['payload']['messages'][0]['content']
+            self.assertEqual('contrastive stress' in message, isolated)
+            self.assertEqual(neighbor.selected.text in message, not isolated)
+
     def test_lazy_constructors_and_strict_legacy_failure_safeguards(self):
         with patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("network")):
             Translate()

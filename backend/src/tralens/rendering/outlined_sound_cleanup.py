@@ -67,7 +67,29 @@ def joint_mask(rgb, owned, protected, zone, *, extend=False):
         keep |= (hits >= .90 * stats[:, -1]) & (stats[:, -1] - hits <= 512) & (stats[:, 2:4].max(1) <= 220)
     keep[0] = False
     ink = (core != 0) | nearby | keep[components]
-    return (cv2.dilate(ink.astype(np.uint8), np.ones((5,5),np.uint8)) != 0) & ~other
+    mask = (cv2.dilate(ink.astype(np.uint8), np.ones((5,5),np.uint8)) != 0) & ~other
+    return complete_rims(pixels, mask, other)
+
+
+def complete_rims(pixels, mask, protected):
+    # A softer dark threshold joins neighboring rims. Check their near-black
+    # cores separately for small slivers left inside an otherwise removed stroke.
+    gray = pixels.max(2)
+    core = (gray < 55) & (np.ptp(pixels, axis=2) < 20)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8), 8)
+    total = stats[:, cv2.CC_STAT_AREA]
+    remainder = total - np.bincount(labels[mask & core], minlength=len(stats))
+    complete = ((total >= 32) & (total <= 2400) & (remainder > 0) & (remainder <= 48)
+                & (remainder <= .05 * total) & (stats[:, 2:4].max(1) <= 150))
+    complete[0] = False
+    complete[np.unique(labels[protected & core])] = False
+    if complete.any():
+        # Include the antialiased edge but never cross a neighboring text mask.
+        nearby = cv2.dilate(mask.astype(np.uint8), np.ones((7,7), np.uint8)) != 0
+        slivers = complete[labels] & nearby & ~mask
+        fringe = cv2.dilate(slivers.astype(np.uint8), np.ones((3,3), np.uint8)) != 0
+        mask |= fringe & (gray < 160) & (np.ptp(pixels, axis=2) < 34) & ~protected
+    return mask
 
 
 def clipped_rims(pixels, mask, owned, protected):
@@ -201,13 +223,20 @@ def tile_repair(rgb, zone, mask, protected, source, binding, backend, deadline, 
     return restored, requests
 
 
-def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wrap=False):
+def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wrap=False, source_angle=None):
     """Let parallel diagonal effects interleave where their actual strokes leave room."""
     from . import natural
     l,t,r,b = map(int,frame)
     width,height = r-l,b-t
     if min(width,height)<8 or max(width,height)>1024 or width*height>160000 or len(text)>96:
         return None
+    if source_angle:
+        # Work in the word's own coordinates. A long English sound can fit along
+        # a diagonal even when it cannot fit in the source's horizontal extent.
+        if not wrap:
+            width = min(640,max(width,round(style['min_size']*len(text)*.92)))
+        height = max(height,2*style['min_size'])
+        style = {**style,'rotation':0}
     canvas = Image.new('L',(width+24,height+20),255)
     try:
         layer,proof = natural.layout(text,font,coverage,canvas,style,fixed_breaks=None if wrap else ())
@@ -217,6 +246,10 @@ def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wr
         return None
     ink = layer.getchannel('A').getbbox()
     glyph = layer.crop(ink)
+    if source_angle:
+        glyph = glyph.rotate(source_angle, Image.Resampling.BICUBIC, expand=True)
+        glyph = glyph.crop(glyph.getchannel('A').getbbox())
+        proof.update(source_rotation=source_angle,origin=None)
     tile = Image.new('RGBA',(glyph.width+12,glyph.height+12))
     tile.paste(glyph,(6,6))
     footprint = cv2.dilate(np.asarray(tile.getchannel('A')),np.ones((5,5),np.uint8)) != 0
@@ -232,9 +265,139 @@ def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wr
     return None
 
 
+def _pack_nearby(choices, shape):
+    """Place the most constrained sound first. Backtrack only within the work budget."""
+    reserved = np.zeros(shape, bool)
+    placed = {}
+    searches = 0
+    pixel_budget = 500_000_000
+
+    def place(remaining):
+        nonlocal searches, pixel_budget
+        if not remaining:
+            return True
+        if searches >= 80 or pixel_budget <= 0:
+            return False
+        searches += 1
+        best = None
+        for key in remaining:
+            variants, positions = choices[key]
+            free = []
+            for _, variant, x, y in positions:
+                if any(v == variant and abs(x - px) < 9 and abs(y - py) < 9 for v, px, py in free):
+                    continue
+                footprint = variants[variant][2]
+                height, width = footprint.shape
+                pixel_budget -= footprint.size
+                if pixel_budget <= 0:
+                    return False
+                if not (reserved[y:y+height, x:x+width] & footprint).any():
+                    free.append((variant, x, y))
+                    if len(free) == 8:
+                        break
+            if not free:
+                return False
+            if best is None or len(free) < len(best[1]):
+                best = key, free
+
+        key, free = best
+        rest = [other for other in remaining if other != key]
+        for variant, x, y in free:
+            tile, proof, footprint = choices[key][0][variant]
+            area = reserved[y:y+tile.height, x:x+tile.width]
+            area[footprint] = True
+            if place(rest):
+                placed[key] = tile, (x, y), proof
+                return True
+            area[footprint] = False
+        return False
+
+    order = sorted(choices, key=lambda key: len(choices[key][1]))
+    return placed if place(order) else None
+
+
+def pack_parallel_sounds(original, raw, active, rows, blocked, zone, font_resolver, style, group_angle, *, scale):
+    """Set a crowded run across its baseline while retaining the full letter height."""
+    from . import natural, replacement
+
+    x, y, right, bottom = zone
+    pixels = original[y:bottom, x:right]
+    members = set().union(*(ids for _, _, _, ids in active))
+    polygons = {d['source_id']: np.asarray(d['polygon'], np.int32) - np.int32([x, y])
+                for d in raw if d['source_id'] in members}
+    if polygons.keys() != members:
+        return None
+    owned = np.zeros(blocked.shape, np.uint8)
+    for polygon in polygons.values():
+        cv2.fillPoly(owned, [polygon], 1)
+    ink = joint_mask(pixels, owned != 0, blocked, (0, 0, right-x, bottom-y))
+    if not ink.any():
+        return None
+    size = style['min_size']
+    distance = cv2.distanceTransform((~ink).astype(np.uint8), cv2.DIST_L2, 5)
+    forbidden = (blocked | (distance > .9 * size)).astype(np.float32)
+    lettering = {**style, 'max_size': size, 'rotation': 0, 'leading': 0., 'outline': 2,
+                 'fill': [255]*3, 'outline_fill': [0]*3}
+    choices = {}
+    for i, binding, _, ids in active:
+        points = np.vstack([polygons[key] for key in ids])
+        left, top = points.min(0).clip(0, None)
+        right, bottom = np.minimum(points.max(0), pixels.shape[1::-1])
+        text = binding['text']
+        if right <= left or bottom <= top or len(text) > 96:
+            return None
+        cx, cy = (left+right)//2, (top+bottom)//2
+        angle = rows[i].get('source_rotation') or group_angle
+        panel = replacement.painted_panel_limits(pixels, (left, top, right, bottom))
+        font, coverage = font_resolver(rows[i])
+        variants, positions = [], []
+        # Try one line and two widths for wrapping longer renditions on their baseline.
+        widths = (size*len(text), (right-left)/scale, (right-left)*.88)
+        for width in dict.fromkeys(min(720, max(68, round(w))) for w in widths):
+            canvas = Image.new('L', (width, min(512, 5*size)), 255)
+            try:
+                layer, proof = natural.layout(text, font, coverage, canvas, lettering)
+            except natural.ResourceLimit:
+                raise
+            except ValueError:
+                continue
+            if any(p['draw_text'] == proof['draw_text'] for _, p, _ in variants):
+                continue
+            glyph = layer.crop(layer.getchannel('A').getbbox())
+            if scale < 1:
+                glyph = glyph.resize((max(1, round(glyph.width*scale)), glyph.height), Image.Resampling.LANCZOS)
+            glyph = glyph.rotate(angle, Image.Resampling.BICUBIC, expand=True)
+            glyph = glyph.crop(glyph.getchannel('A').getbbox())
+            tile = Image.new('RGBA', (glyph.width+4, glyph.height+4))
+            tile.paste(glyph, (2, 2))
+            footprint = cv2.dilate(np.asarray(tile.getchannel('A')), np.ones((3, 3), np.uint8)) != 0
+            h, w = footprint.shape
+            reach = min(36, size)
+            x0, y0 = max(panel[0], cx-w//2-reach), max(panel[1], cy-h//2-reach)
+            x1, y1 = min(panel[2]-w, cx-w//2+reach), min(panel[3]-h, cy-h//2+reach)
+            if x1 < x0 or y1 < y0:
+                continue
+            # Only the rotated strokes need free space. Adjacent labels can
+            # share the empty corners of their bounding boxes.
+            collisions = cv2.matchTemplate(forbidden[y0:y1+h, x0:x1+w], footprint.astype(np.float32), cv2.TM_CCORR)
+            yy, xx = np.where(collisions[::3, ::3] < .5)
+            xx, yy = x0+3*xx, y0+3*yy
+            scores = (xx+w/2-cx)**2 + (yy+h/2-cy)**2
+            positions.extend((float(score), len(variants), int(px), int(py)) for score, px, py in zip(scores, xx, yy))
+            proof.update(horizontal_scale=scale, source_rotation=angle, origin=None,
+                         ink_bounds=tile.getchannel('A').getbbox(),
+                         local_alpha_pixels=int(np.count_nonzero(tile.getchannel('A'))),
+                         placement_policy='source_centered_outlined_sound')
+            variants.append((tile, proof, footprint))
+        if not positions:
+            return None
+        choices[i] = variants, sorted(positions)
+    return _pack_nearby(choices, blocked.shape)
+
+
 def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, protected, font_resolver, style, *, force=False):
     """Pack the verified targets together, keeping every other existing glyph fixed."""
-    from . import natural, replacement
+    from . import natural, replacement, orientation
     x,y,right,bottom = zone
     base = np.asarray(text).copy()
     occupied = layout.copy()
@@ -278,7 +441,14 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
             dx,dy = (p[1]-p[0]) + (p[2]-p[3])
             if dx>0 and .2*dx<abs(dy)<dx:
                 slopes.append(float(-np.degrees(np.arctan2(dy,dx))))
-    group_angle = float(np.clip(np.median(slopes),-20,20)) if len(slopes)>=3 and np.ptp(slopes)<16 else 0.
+    group_angle = float(np.median(slopes)) if len(slopes)>=3 and np.ptp(slopes)<16 else 0.
+    packed = None
+    if len(active) >= 3 and (group_angle or all(rows[i].get('source_rotation') for i, *_ in active)):
+        for scale in (1., .70):
+            packed = pack_parallel_sounds(original, raw, active, rows, blocked, zone, font_resolver,
+                                          style, group_angle, scale=scale)
+            if packed:
+                break
     for i,binding,_,ids in sorted(active,key=lambda entry:-len(entry[1]['text'])):
         polygons = np.vstack([d['polygon'] for d in raw if d['source_id'] in ids])
         l,t = np.floor(polygons.min(0)).astype(int)
@@ -297,16 +467,17 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
                 angle = float(np.clip(-np.degrees(np.arctan2(dy,dx)), -20,20))
         # joint_mask only commits these placements on finding pale letter bodies
         # enclosed by dark rims in the source. Match that measured polarity.
-        lettering_style = {**style,'rotation':angle,'max_size':style['min_size'],
+        physical_angle = rows[i].get('source_rotation') or group_angle or None
+        lettering_style = {**style,'rotation':float(np.clip(angle,-20,20)),'max_size':style['min_size'],
                            'fill':[255]*3,'outline_fill':[0]*3,'outline':2}
-        fit = source_centered_lettering(binding['text'],font,coverage,frame,confined,lettering_style)
+        fit = packed[i] if packed else source_centered_lettering(binding['text'],font,coverage,frame,confined,lettering_style,source_angle=physical_angle)
         if fit is None:
             # The uppercase rendition can be wider than its source. Try a
             # compact wrapped version on the same footprint before moving it.
             fit = source_centered_lettering(binding['text'],font,coverage,frame,confined,
-                {**lettering_style,'min_size':min(style['min_size'],max(14,round(style['min_size']*.78)))},wrap=True)
+                {**lettering_style,'min_size':min(style['min_size'],max(14,round(style['min_size']*.78)))},wrap=True,source_angle=physical_angle)
         if fit is None:
-            for rotation in dict.fromkeys((angle,0)):
+            for rotation in dict.fromkeys((lettering_style['rotation'],0)):
                 try:
                     fit = replacement.patch_layout(binding['text'],font,coverage,frame,confined,
                         {**lettering_style,'rotation':rotation},outline=2)
@@ -330,6 +501,9 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
         if fit is None:
             return None
         layer,(px,py),proof = fit
+        if rows[i].get('source_rotation'):
+            layer,(px,py),proof = orientation.turn(layer,(px,py),proof,rows[i]['source_rotation'],
+                ~confined,padding=6)
         h,w = layer.height,layer.width
         alpha = np.asarray(layer.getchannel('A'))
         blocked[py:py+h,px:px+w] |= cv2.dilate(alpha,np.ones((5,5),np.uint8)) != 0

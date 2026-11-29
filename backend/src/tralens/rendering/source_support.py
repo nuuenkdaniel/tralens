@@ -14,6 +14,18 @@ POLICY='source_bound_semantic_strokes_v4_thin_contacts'
 CONTEXT_POLICY='inference_only_neighbor_lettering_v1'
 
 
+def isolated_printed_strokes(crop, own, protected):
+    """Separate an isolated inscription from a seam or frame at its boundary."""
+    ink = own & (crop.max(axis=2) < 174)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    touching = np.unique(labels[own & ~p.erode(own, 2)])
+    on_edge = np.zeros(len(stats), bool)
+    on_edge[touching] = True
+    core = ink & ~on_edge[labels] & (stats[labels, cv2.CC_STAT_AREA] > 3) & ~protected
+    border = p.dilate(ink & on_edge[labels], 1)
+    return core, border
+
+
 def restore_paper_band(crop, candidate, own, mask, protected):
     """Carry a uniform printed stripe through a white knockout around narrow lettering."""
     x,y,w,h = cv2.boundingRect(own.astype(np.uint8))

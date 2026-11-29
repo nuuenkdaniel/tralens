@@ -3,6 +3,7 @@
 Never trim a renderer's target or split a translation and pick its first phrase.
 The original response survives as evidence and remains the fallback on failure.
 """
+import json
 import re
 from functools import lru_cache
 
@@ -66,6 +67,21 @@ WAIT_SOURCE = re.compile(r'の[をは](?:少し|しばらく)?お待ちくださ
 WAIT_TARGET = re.compile(r"\b(?:wait|hold|delay|postpone|refrain|before|until|yet)\b", re.I)
 WAIT_INSTRUCTION = ('Preserve the request to wait, including exactly what the listener '
     'is asked to wait for or delay. ')
+CONTEXT_GLOSS = 'page_attested_dictionary_sense_v1'
+
+
+def dictionary_senses(source, target):
+    """A short unpunctuated label rendered as a list of dictionary senses."""
+    if (not re.fullmatch(r'[一-鿿ぁ-ゖァ-ヺー가-힣]{1,6}', source.strip())
+            or len(target) > 160 or not re.search(r';|(?<=\w)/(?=\w)', target)):
+        return ()
+    choices = tuple(part.strip() for part in re.split(r'[;/]', target.strip().rstrip('.')))
+    if (3 <= len(choices) <= 6 and len({part.casefold() for part in choices}) == len(choices)
+            and all(re.fullmatch(r"[A-Za-z]+(?:[ '-][A-Za-z]+){0,3}", part) for part in choices)):
+        return choices
+    return ()
+
+
 GLOSS = 'single_caption_gloss_v1'
 GLOSS_LIST = re.compile(r'[a-z]+(?:, [a-z]+){2,4}')
 GLOSS_INSTRUCTION = ('Give one natural English expression for this caption. Use a single rendition that can '
@@ -357,7 +373,7 @@ def extra_circumstance(source, target):
                 and re.search(r'\b(?:with (?:the|an?|my|our|his|her)|while|because|leaving the)\b',target,re.I))
 
 
-SELECTION = {SOUND_LETTERING:'sound_lettering', BORROWED:'isolated_target', NOUN_LABEL:'common_noun', URGENT:"urgency", BAR_CALL:"bar_address", REREAD:"consistent_local_reread", **{key:'visual_context' for key in VISUAL_POLICIES}, TICKET_GATE:'station_label', BANNER_TERM:'page_title_term', GLOSS:'single_caption_gloss', SUBJECT:'unfinished_subject', COMMAND:'command_verb', LOAN:'technical_loanword', POLICY:'single_rendition',
+SELECTION = {CONTEXT_GLOSS:'contextual_sense', SOUND_LETTERING:'sound_lettering', BORROWED:'isolated_target', NOUN_LABEL:'common_noun', URGENT:"urgency", BAR_CALL:"bar_address", REREAD:"consistent_local_reread", **{key:'visual_context' for key in VISUAL_POLICIES}, TICKET_GATE:'station_label', BANNER_TERM:'page_title_term', GLOSS:'single_caption_gloss', SUBJECT:'unfinished_subject', COMMAND:'command_verb', LOAN:'technical_loanword', POLICY:'single_rendition',
              UNFINISHED:'unfinished_contrast', WAIT:'request_to_wait'}
 
 
@@ -530,6 +546,8 @@ def candidate_matches(policy, primary, candidate, source='', *, term=None):
         if source.startswith('ようこそ') and not re.search(r'\bwelcome\b', candidate, re.I):
             return False
         return contains_loanword(candidate, term) and re.findall(r'\d+', primary) == re.findall(r'\d+', candidate)
+    if policy == CONTEXT_GLOSS:
+        return candidate in dictionary_senses(source, primary)
     if policy == GLOSS:
         return candidate.strip().rstrip('.').casefold() in primary.strip().split(', ')
     if policy == SUBJECT:
@@ -559,7 +577,7 @@ def candidate_matches(policy, primary, candidate, source='', *, term=None):
         and re.findall(r'\d+(?:[.,]\d+)*',primary) == re.findall(r'\d+(?:[.,]\d+)*',candidate))
 
 
-def payload(original, policy=POLICY, source='', *, term=None, punctuation='', scene=()):
+def payload(original, policy=POLICY, source='', *, term=None, punctuation='', scene=(), choices=()):
     from copy import deepcopy
     result=deepcopy(original)
     messages=result['messages']
@@ -567,6 +585,14 @@ def payload(original, policy=POLICY, source='', *, term=None, punctuation='', sc
         raise ValueError('single-rendition retry requires one native specialist user message')
     text=messages[0]['content']
     marker='Please translate the following '
+    if policy == CONTEXT_GLOSS:
+        messages[0] = {'role':'user', 'content':(
+            'Choose the English meaning of the target that is supported by the other printed text. '
+            'Return an empty sense if none fits or the evidence is ambiguous. '
+            + json.dumps({'target':source, 'page_text':scene, 'senses':choices}, ensure_ascii=False))}
+        result['format'] = {'type':'object', 'required':['sense'], 'additionalProperties':False,
+                            'properties':{'sense':{'type':'string', 'enum':['', *choices]}}}
+        return result
     if policy == FACIAL_MOTION:
         messages[0]['content'] = ('Identify what, if anything, is between the teeth. If the mouth is empty, '
             'render the sudden facial reaction rather than chewing. The Japanese effect '+source+
@@ -1603,3 +1629,69 @@ OUTLINED_FRAGMENT_GUIDE = (
     'The large outlined word was read separately from the finer writing behind it. '
     'It trails off with an ellipsis. Use the depicted activity and nearby dialogue to infer '
     'the interrupted word. Letter that brief action or reaction in English with an ellipsis.')
+
+
+def navigation_labels(target, units):
+    """Recognize a contiguous row of compact headings from the printed baselines."""
+    def label_box(unit):
+        src = unit.selected
+        if (src.origin != 'raw_main_reading' or len(unit.member_ids) != 1 or
+                not re.fullmatch(r'[\u3400-\u9fff·・]{2,14}',src.text)):
+            return None
+        rows = json.loads(src.evidence_json)
+        if not rows or not rows[0].get('polygon') or rows[0].get('confidence',0) < .7:
+            return None
+        x,y = zip(*rows[0]['polygon'])
+        return min(x),min(y),max(x),max(y)
+
+    # A printed list of topics needs all its parts. The compact-heading
+    # prompt can otherwise collapse distinct items into a single category.
+    box = label_box(target)
+    if not box or re.search('[·・]',target.selected.text):
+        return []
+    l,t,r,b = box
+    h = b-t
+    aligned = [(l,r,target)]
+    for unit in units:
+        if unit.unit_id == target.unit_id or unit.page_json != target.page_json or unit.disposition == 'blocked':
+            continue
+        other = label_box(unit)
+        if other:
+            x,y,s,z = other
+            if (abs((y+z)-(t+b)) < h*.6 and .65*h <= z-y <= 1.45*h and s-x >= z-y):
+                aligned.append((x,s,unit))
+    run = []
+    for left,right,unit in sorted(aligned,key=lambda item:item[0]):
+        if run and not -.2*h <= left-run[-1][0] <= 3*h:
+            if any(u.unit_id == target.unit_id for _,u in run):
+                break
+            run = []
+        run.append((right,unit))
+    if len(run) < 5 or not any(u.unit_id == target.unit_id for _,u in run):
+        return []
+    return [u.selected.text for _,u in run if u.unit_id != target.unit_id][:12]
+
+
+def dated_issue_text(source, nearby):
+    """Resolve a short printed year only when the page explicitly names its calendar."""
+    digits = '零一二三四五六七八九'
+    def number(token):
+        token = token.replace('〇','零')
+        if token.isascii() and token.isdecimal():
+            return int(token)
+        if all(ch in digits for ch in token):
+            return int(''.join(str(digits.index(ch)) for ch in token))
+        match = re.fullmatch(r'(?:([一二三四五六七八九])百零?)?(?:([一二三四五六七八九]?)十)?([一二三四五六七八九]?)',token)
+        if match:
+            hundreds,tens,ones = match.groups()
+            return 100*digits.index(hundreds or '零') + (0 if tens is None else 10*digits.index(tens or '一')) + digits.index(ones or '零')
+    years = {number(value) for line in nearby for value in
+             re.findall(r'(?:中華民國|中华民国|民國|民国)([0-9零〇一二三四五六七八九十百]{1,7})年',line)}
+    def expand(match):
+        year = number(match[1])
+        if year in years and year and 1 <= year <= 300:
+            return f'西元{year+1911}年度'
+        return match[0]
+    # Only change abbreviated publication/fiscal years. Explicit eras,
+    # durations, ordinals, and Gregorian dates keep their printed form.
+    return re.sub(r'(?<![第國国0-9零〇一二三四五六七八九十百])([0-9零〇一二三四五六七八九十百]{1,7})年度',expand,source)

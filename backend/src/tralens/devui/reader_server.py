@@ -104,9 +104,10 @@ class ReaderHandler(Handler):
             elif match := re.fullmatch(f"/api/library/pages/({ID})/transcript", path):
                 self.json(200, self.server.library.transcript(match[1], self.account))
             elif match := re.fullmatch(
-                f"/api/library/pages/({ID})/(original|translated)(/thumbnail)?", path
+                f"/api/library/pages/({ID})/(?:(original|translated)(/thumbnail)?|(aligned))", path
             ):
-                page, variant, thumb = match.groups()
+                page, variant, thumb, aligned = match.groups()
+                variant = aligned or variant
                 load = self.server.library.thumbnail if thumb else self.server.library.image
                 mime, data = load(page, variant, self.account)
                 self.respond(200, data, mime)

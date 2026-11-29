@@ -320,7 +320,7 @@ def ruled_label_room(clean, source, blocked):
     return (labels==support.argmax())
 
 
-def replace_at_source(rgb, bounds, own, blocked, text, font_data, coverage, style):
+def replace_at_source(rgb, bounds, own, blocked, text, font_data, coverage, style, *, angle=None):
     """Last resort for replace-all: clean the owned polygons and letter the same region."""
     left, top, right, bottom = bounds
     width, height = right - left, bottom - top
@@ -359,6 +359,9 @@ def replace_at_source(rgb, bounds, own, blocked, text, font_data, coverage, styl
             continue
     else:
         raise ValueError('no exact source-local lettering fits clear of neighboring text')
+    if angle:
+        from . import orientation
+        layer,proof = orientation.within(layer,proof,angle,room)
     mask = erase | (np.asarray(layer.getchannel('A')) != 0)
     patch = Image.fromarray(clean).convert('RGBA')
     patch.putalpha(Image.fromarray(mask.astype(np.uint8)*255))
@@ -413,7 +416,7 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
     else:
         region = rgb.crop(window)
         try:
-            placed = replace_at_source(region,bounds,own,blocked,label,*font,style)
+            placed = replace_at_source(region,bounds,own,blocked,label,*font,style,angle=row.get('source_rotation'))
         except ValueError:
             pass
         else:
@@ -449,7 +452,7 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
         plate[erase] = clean[erase]
         clean = plate
         blocked = type_blocked & ~erase
-    patch,letters,proof = compact_lettering.paint(clean,erase,bounds,blocked,label,font[0],style)
+    patch,letters,proof = compact_lettering.paint(clean,erase,bounds,blocked,label,font[0],style,angle=row.get('source_rotation'))
     return ('aggressive',patch,letters,(0,0),proof,[{'route':'compact_source_lettering','cleanup':method}]),window,own,blocked,bounds
 
 
@@ -543,6 +546,10 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
                 args = (rgb,(x,y,x+w,y+h),own,blocked,row['binding']['text'],font_data,coverage,style)
                 kind,patch,lettering,xy,proof,routes = place(*args,protect_artwork=protect_artwork)
             px,py = xy;ph,pw = patch.height,patch.width
+            if row.get('source_rotation') and kind == 'patch':
+                from . import orientation
+                lettering,proof = orientation.within(lettering,proof,row['source_rotation'],
+                                                      np.asarray(patch.getchannel('A')) != 0)
             ink = lettering.getchannel('A').getbbox()
             lx,ly = px,py
             px,py = px+ox,py+oy

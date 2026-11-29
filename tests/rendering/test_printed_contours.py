@@ -65,3 +65,27 @@ class HollowEffectTests(unittest.TestCase):
         self.assertTrue(np.all((tones[strokes]>=50)&(tones[strokes]<=55)))
         crop[51:,25] = 255
         self.assertFalse(vertical_continuations(crop,hidden,protected)[0].any())
+
+    def test_caption_initial_requires_matching_print_and_spares_other_ink(self):
+        from tralens.rendering.printed_contours import caption_initial
+
+        paper = np.full((45, 110, 3), 255, np.uint8)
+        ink = (95, 52, 112)
+        paper[10:27, 10:15] = ink
+        paper[10:14, 10:25] = ink
+        paper[24:30, 23:30] = (30, 105, 67)
+        for x in (42, 54, 67):
+            paper[13:23, x:x+3] = ink
+        probability = np.zeros(paper.shape[:2], np.uint8)
+        probability[:, 40:75] = 180
+        protected = np.zeros(paper.shape[:2], bool)
+        detections = [
+            dict(text='日', confidence=.95, polygon=[[6,6],[31,6],[31,31],[6,31]]),
+            dict(text='月天地', confidence=.92, polygon=[[38,8],[77,8],[77,28],[38,28]]),
+        ]
+        def mask():
+            return caption_initial(paper, (0, 0), probability, detections, protected, probability != 0)
+        self.assertTrue(mask()[12,12])
+        self.assertFalse(mask()[24:30,23:30].any())
+        probability.fill(0)
+        self.assertIsNone(mask())

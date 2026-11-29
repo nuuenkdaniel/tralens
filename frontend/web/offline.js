@@ -209,6 +209,10 @@ export function downloads(username, {escape, notify, direction, unauthorized, pr
       '" dir="' + (direction() === "rtl" ? "rtl" : "ltr") + '"' + (saved === 1 ? ' disabled' : '') +
       '></label><button class="btn" data-local="next"' +
       (i+1 < saved ? '' : ' disabled') + '>Next</button></footer></div>';
+    const image = dialog.querySelector(".offline-canvas img");
+    const fitPage = () => image.classList.toggle("long-page", image.naturalHeight > 3 * image.naturalWidth);
+    image.addEventListener("load", fitPage, {once:true});
+    if (image.complete) fitPage();
     schedule([active]);
     const control = focused?.dataset.local;
     if (focused?.type === "range") dialog.querySelector('input[type="range"]').focus({preventScroll:true});

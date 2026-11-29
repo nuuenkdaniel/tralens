@@ -1257,7 +1257,53 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     independent = []
     if source_language == "zh":
         groups = join_chinese_inline(group_slanted_caption_rows(groups), bgr)
+    # A faint repeated imprint can cross a dark heading. Keep their source
+    # readings independent before asking either translator for English.
+    from .printed_page import repeated_print, join_printed_paragraphs
+    if len(groups) >= 8 and any(len(g.group) > 1 for g in groups):
+        imprint = repeated_print(ink.gray,
+                                 [(b.box_id,b.text,b.poly) for g in groups for b in g.group])
+        if imprint:
+            split = []
+            for group in groups:
+                foreground = [b for b in group.group if b.box_id not in imprint]
+                background = [b for b in group.group if b.box_id in imprint]
+                if foreground and background:
+                    split.extend(Text_Group(part, method='separate_print_layers', direction=group.direction)
+                                 for part in (foreground,background))
+                else:
+                    split.append(group)
+            groups = split
+    if source_language == 'zh':
+        groups = join_printed_paragraphs(groups,ink.gray)
+    if source_language == 'ko':
+        for raw,box in ordered:
+            if 'spaced_hanja' not in raw.metadata_json:
+                continue
+            ids = json.loads(raw.metadata_json)['spaced_hanja']['ids']
+            if (ids[0] != box.box_id or not set(ids).isdisjoint(set(annotations) | set(annotations.values()))
+                    or not all(i in by_id for i in ids)):
+                continue
+            remaining = []
+            for group in groups:
+                rest = [member for member in group.group if member.box_id not in ids]
+                if len(rest) == len(group.group):
+                    remaining.append(group)
+                elif rest:
+                    remaining.append(Text_Group(rest,method=group.method,direction=group.direction))
+            groups = remaining + [Text_Group([by_id[i][1] for i in ids],method='spaced_hanja',direction='vertical')]
+    turns = {box.box_id: json.loads(raw.metadata_json)['confirmed_print_turn']['degrees']
+             for raw,box in ordered if 'confirmed_print_turn' in raw.metadata_json}
     for group in groups:
+        # Physical turns can put a sign beside an upright column in the same
+        # detector group. Keep each distinct reading direction independently placeable.
+        directions = [turns.get(box.box_id,0) for box in group.group] if turns else []
+        if len(set(directions)) > 1:
+            from itertools import groupby
+            for _,run in groupby(zip(directions,group.group), key=lambda item:item[0]):
+                independent.append(Text_Group([box for _,box in run],method='separate_print_orientations',
+                                              direction=group.direction))
+            continue
         if len(group.group) == 2:
             first, second = sorted(group.group, key=lambda box: box.bbox[0])
             originals = [by_id[box.box_id][0] for box in (first, second)]
