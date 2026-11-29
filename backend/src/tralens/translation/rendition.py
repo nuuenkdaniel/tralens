@@ -1631,6 +1631,30 @@ OUTLINED_FRAGMENT_GUIDE = (
     'the interrupted word. Letter that brief action or reaction in English with an ellipsis.')
 
 
+def comic_dialogue_guide(language, source):
+    if language in ("Chinese", "zh"):
+        # A subjectless caption can put the regretted action directly after
+        # the verb. Restrict this cue to an identifiable action complement.
+        match = re.fullmatch(
+            r"(長久|长久|久久|一直|至今|終生|终生|終身|终身|一生|永遠|永远)"
+            r"(悔恨|後悔|后悔|懊悔)"
+            r"((?:鑄|铸|傷了|伤了|傷害了|伤害了|錯過|错过|犯下|失去|沒能|没能|未能)[\u3400-\u9fff]+)[。；;！!…]*",
+            source.strip())
+        if match:
+            duration, verb, action = match.groups()
+            return (f"「{action}」 is the action the speaker regrets. 「{duration}」 describes the duration "
+                    f"of 「{verb}」. Keep the caption impersonal when the subject is omitted. ")
+    elif language in ("Korean", "ko"):
+        if re.search(r"[ㅋㅎ]{2,}", source):
+            return ("Use spoken English that reflects the level of familiarity. Render written laughter "
+                    "as audible laughter. Avoid inventing a gender or a relationship for the person addressed. ")
+        if re.search(r"(?:반드시|꼭)[^.!?。？！…~]*(?:하자|가자|보자|만나자|합시다|읍시다)[.!?。？！…~]*$",
+                     source.strip()):
+            return ("A final -자 invites the speaker and listener to act together. Preserve emphasis without "
+                    "changing it to frequency. Preserve a prerequisite expressed by -아야/-어야 when present. ")
+    return ""
+
+
 def navigation_labels(target, units):
     """Recognize a contiguous row of compact headings from the printed baselines."""
     def label_box(unit):

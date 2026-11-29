@@ -36,6 +36,14 @@ class LunaTests(unittest.TestCase):
         self.assertEqual(model.call_args.kwargs['related'], (self.f.image,))
         self.assertEqual(len(model.call_args.args[0]), 2)
 
+    def test_korean_usage_cue_is_bound_to_its_target(self):
+        rows = [dict(id=4, ocr="반드시 기억하자."), dict(id=9, ocr="오늘은 추워.")]
+        with patch.object(luna.frontier, 'infer', return_value={'regions': []}) as model:
+            luna.decide(rows, language="Korean")
+        prompt = model.call_args.args[2]
+        self.assertIn("For target ID 4: A final -자", prompt)
+        self.assertNotIn("For target ID 9:", prompt)
+
     def test_malformed_or_duplicate_regions_do_not_invalidate_siblings(self):
         def decision(i):
             return dict(id=i, source='文字', english='Text', reason='legible', category='translation')

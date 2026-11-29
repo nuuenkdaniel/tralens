@@ -11,7 +11,7 @@ from tests.ocr import test_automatic_recognition as recognition_tests
 from tralens.translation import (Style, TranslationRequest, automatic_units, PreviewTranslator,
                                  OllamaRuntime, CapabilityProfile, GENERALIST, TRANSLATEGEMMA, Translate)
 from tralens.translation.contracts import canonical
-from tralens.translation.runtime import parse_translations
+from tralens.translation.runtime import make_payload, parse_translations
 
 
 def fixture(two=False):
@@ -216,6 +216,51 @@ class RuntimeTests(unittest.TestCase):
             output = PreviewTranslator(runtime, model="test", profile=GENERALIST).translate(req)
             self.assertEqual(output.translations, ((changed.unit_id, "Hello"),))
             runtime.generate.assert_called_once()
+
+    def test_language_codes_preserve_the_same_ocr_line_boundaries_as_language_names(self):
+        unit = self.request.units[0]
+        for language, code, lines, separator in (
+                ("Korean", "ko", ["반드시", "기억하자."], " "),
+                ("Chinese", "zh", ["中心廣場", "公車站牌"], "\n")):
+            evidence = [{"text": line, "polygon": [[0, y], [80, y], [80, y+20], [0, y+20]]}
+                        for line, y in zip(lines, (0, 40))]
+            reading = replace(unit.selected, text="".join(lines), evidence_json=canonical(evidence))
+            target = replace(unit, readings=(reading,), selected_revision=reading.revision)
+            for name in (language, code):
+                request = TranslationRequest((target,), (target.unit_id,), style=Style(source_language=name))
+                prompt = make_payload(request, TRANSLATEGEMMA)["messages"][0]["content"]
+                self.assertTrue(prompt.endswith(separator.join(lines)), name)
+
+    def test_local_dialogue_cues_preserve_source_and_only_apply_to_the_matching_english_reading(self):
+        unit = self.request.units[0]
+        cases = (
+            ("zh", "English", "至今后悔伤了朋友", "「伤了朋友」 is the action"),
+            ("Chinese", "en", "一直後悔錯過那班車。", "「一直」 describes the duration"),
+            ("Chinese", "English", "因為後悔才回來", None),
+            ("Chinese", "English", "長久悔恨使人痛苦", None),
+            ("Chinese", "English", "長久悔恨傷身", None),
+            ("ko", "English", "내일 꼭 다시 만나자!", "invites the speaker and listener"),
+            ("Korean", "en", "반드시 기억하자.", "without changing it to frequency"),
+            ("Korean", "English", "꼭 만나자고 했잖아.", None),
+            ("Korean", "English", "이건 꼭 필요한 의자.", None),
+            ("Korean", "English", "잘 지냈어? ㅋㅋ", "audible laughter"),
+            ("Korean", "French", "반드시 기억하자.", None),
+        )
+        for language, destination, source, cue in cases:
+            with self.subTest(source=source, destination=destination):
+                reading = replace(unit.selected, text=source)
+                changed = replace(unit, readings=(reading,), selected_revision=reading.revision)
+                style = Style(source_language=language, target_language=destination)
+                req = TranslationRequest((changed,), (changed.unit_id,), style=style)
+                runtime = Mock()
+                runtime.generate.return_value = "Test."
+                PreviewTranslator(runtime, model="translategemma:27b", profile=TRANSLATEGEMMA).translate(req)
+                message = runtime.generate.call_args.kwargs["payload"]["messages"][0]["content"]
+                self.assertTrue(message.endswith(source))
+                if cue:
+                    self.assertIn(cue, message)
+                else:
+                    self.assertNotRegex(message, "speaker regrets|invites the speaker|audible laughter")
 
     def test_context_ids_not_output_ids_and_languages_are_configurable(self):
         _, _, units = fixture(two=True)
