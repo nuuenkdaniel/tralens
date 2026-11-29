@@ -201,13 +201,20 @@ def tile_repair(rgb, zone, mask, protected, source, binding, backend, deadline, 
     return restored, requests
 
 
-def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wrap=False):
+def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wrap=False, source_angle=None):
     """Let parallel diagonal effects interleave where their actual strokes leave room."""
     from . import natural
     l,t,r,b = map(int,frame)
     width,height = r-l,b-t
     if min(width,height)<8 or max(width,height)>1024 or width*height>160000 or len(text)>96:
         return None
+    if source_angle:
+        # Work in the word's own coordinates. A long English sound can fit along
+        # a diagonal even when it cannot fit in the source's horizontal extent.
+        if not wrap:
+            width = min(640,max(width,round(style['min_size']*len(text)*.92)))
+        height = max(height,2*style['min_size'])
+        style = {**style,'rotation':0}
     canvas = Image.new('L',(width+24,height+20),255)
     try:
         layer,proof = natural.layout(text,font,coverage,canvas,style,fixed_breaks=None if wrap else ())
@@ -217,6 +224,10 @@ def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wr
         return None
     ink = layer.getchannel('A').getbbox()
     glyph = layer.crop(ink)
+    if source_angle:
+        glyph = glyph.rotate(source_angle, Image.Resampling.BICUBIC, expand=True)
+        glyph = glyph.crop(glyph.getchannel('A').getbbox())
+        proof.update(source_rotation=source_angle,origin=None)
     tile = Image.new('RGBA',(glyph.width+12,glyph.height+12))
     tile.paste(glyph,(6,6))
     footprint = cv2.dilate(np.asarray(tile.getchannel('A')),np.ones((5,5),np.uint8)) != 0
@@ -234,7 +245,7 @@ def source_centered_lettering(text, font, coverage, frame, blocked, style, *, wr
 
 def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, protected, font_resolver, style, *, force=False):
     """Pack the verified targets together, keeping every other existing glyph fixed."""
-    from . import natural, replacement
+    from . import natural, replacement, orientation
     x,y,right,bottom = zone
     base = np.asarray(text).copy()
     occupied = layout.copy()
@@ -278,7 +289,7 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
             dx,dy = (p[1]-p[0]) + (p[2]-p[3])
             if dx>0 and .2*dx<abs(dy)<dx:
                 slopes.append(float(-np.degrees(np.arctan2(dy,dx))))
-    group_angle = float(np.clip(np.median(slopes),-20,20)) if len(slopes)>=3 and np.ptp(slopes)<16 else 0.
+    group_angle = float(np.median(slopes)) if len(slopes)>=3 and np.ptp(slopes)<16 else 0.
     for i,binding,_,ids in sorted(active,key=lambda entry:-len(entry[1]['text'])):
         polygons = np.vstack([d['polygon'] for d in raw if d['source_id'] in ids])
         l,t = np.floor(polygons.min(0)).astype(int)
@@ -297,16 +308,17 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
                 angle = float(np.clip(-np.degrees(np.arctan2(dy,dx)), -20,20))
         # joint_mask only commits these placements on finding pale letter bodies
         # enclosed by dark rims in the source. Match that measured polarity.
-        lettering_style = {**style,'rotation':angle,'max_size':style['min_size'],
+        physical_angle = rows[i].get('source_rotation') or group_angle or None
+        lettering_style = {**style,'rotation':float(np.clip(angle,-20,20)),'max_size':style['min_size'],
                            'fill':[255]*3,'outline_fill':[0]*3,'outline':2}
-        fit = source_centered_lettering(binding['text'],font,coverage,frame,confined,lettering_style)
+        fit = source_centered_lettering(binding['text'],font,coverage,frame,confined,lettering_style,source_angle=physical_angle)
         if fit is None:
             # The uppercase rendition can be wider than its source. Try a
             # compact wrapped version on the same footprint before moving it.
             fit = source_centered_lettering(binding['text'],font,coverage,frame,confined,
-                {**lettering_style,'min_size':min(style['min_size'],max(14,round(style['min_size']*.78)))},wrap=True)
+                {**lettering_style,'min_size':min(style['min_size'],max(14,round(style['min_size']*.78)))},wrap=True,source_angle=physical_angle)
         if fit is None:
-            for rotation in dict.fromkeys((angle,0)):
+            for rotation in dict.fromkeys((lettering_style['rotation'],0)):
                 try:
                     fit = replacement.patch_layout(binding['text'],font,coverage,frame,confined,
                         {**lettering_style,'rotation':rotation},outline=2)
@@ -330,6 +342,9 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
         if fit is None:
             return None
         layer,(px,py),proof = fit
+        if rows[i].get('source_rotation'):
+            layer,(px,py),proof = orientation.turn(layer,(px,py),proof,rows[i]['source_rotation'],
+                ~confined,padding=6)
         h,w = layer.height,layer.width
         alpha = np.asarray(layer.getchannel('A'))
         blocked[py:py+h,px:px+w] |= cv2.dilate(alpha,np.ones((5,5),np.uint8)) != 0

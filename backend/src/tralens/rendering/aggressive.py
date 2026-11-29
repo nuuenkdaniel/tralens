@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image,ImageDraw
 
 from . import natural as n, preparation as p, typography
-from . import reconstruction as rec, source_support, source_extents
+from . import reconstruction as rec, source_support, source_extents, orientation
 
 
 POLICY='crop_local_aggressive_v10_corroborated_extents'
@@ -2180,6 +2180,17 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry.update(status='cleanup_candidate_only',reason=entry.get('placement_failure','earlier_output_reserved'),
                 selected_attempt=chosen,method=method,assessment=signals)
             continue
+        if row.get('source_rotation'):
+            paper = ~placement_obstacles(candidate,job['own'])
+            if row.get('effect_style') or row.get('lettering_role') == 'shout':
+                from .replacement import painted_panel_limits
+                fx,fy,fr,fb = painted_panel_limits(job['crop'], (sx,sy,sx+sw,sy+sh))
+                stroke_band = orientation.extended_baseline(job['own'],row['source_rotation'],job['proof']['size'])
+                paper[fy:fb,fx:fr] |= stroke_band[fy:fb,fx:fr]
+            allowed = paper & ~(job['protected'] | blocked)
+            layer,job['proof'] = orientation.within(layer,job['proof'],row['source_rotation'],allowed)
+            local_alpha = np.asarray(layer.getchannel('A')) != 0
+            entry['layout'] = job['proof']
         plate[y:b,x:r][mask]=candidate[mask];erase[y:b,x:r]|=mask;layout[y:b,x:r]|=local_alpha
         new_text.alpha_composite(layer,dest=(x,y));alpha[y:b,x:r]|=local_alpha
         occupied=mask|local_alpha

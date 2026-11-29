@@ -175,8 +175,11 @@ def letters(clean, bounds, blocked, text, font_data, style):
     return layer, proof
 
 
-def paint(clean, erase, bounds, blocked, text, font_data, style):
+def paint(clean, erase, bounds, blocked, text, font_data, style, *, angle=None):
     layer, proof = letters(clean, bounds, blocked, text, font_data, style)
+    if angle:
+        from . import orientation
+        layer,proof = orientation.within(layer,proof,angle,~blocked)
     patch = Image.fromarray(clean).convert('RGBA')
     mask = erase | (np.asarray(layer.getchannel('A')) != 0)
     patch.putalpha(Image.fromarray(mask))
