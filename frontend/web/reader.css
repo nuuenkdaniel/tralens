@@ -771,7 +771,10 @@ dialog::backdrop {
   min-height: 260px;
 }
 .wipe {
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
+}
+.zoomed .wipe {
+  touch-action: manipulation;
 }
 
 .wipe::after {
