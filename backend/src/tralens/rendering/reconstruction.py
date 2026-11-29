@@ -46,6 +46,9 @@ def model_identity(config):
     identity = {key:config.get(key) for key in ('backend','sha256','config_revision')}
     if config.get('backend') == 'lama-onnx-512' and 'threads' in config:
         identity['threads'] = lama_threads(config)
+    if config.get('backend') == 'lama-onnx-512' and config.get('device', 'cpu') != 'cpu':
+        require(config['device'] == 'cuda', 'unsupported LaMa device')
+        identity['device'] = 'cuda'
     if config.get('prefill'):
         identity['prefill'] = config['prefill']
     return identity
@@ -100,10 +103,11 @@ def configuration(path, policy=None):
         return dict(backend='sdxl-inpaint', model=str(model), python=str(python), sha256=identity,
                     config_revision=revision(config))
     require(policy != 'sdxl', 'inpainting configuration does not match selection')
-    require(set(config) - {'threads'} == {'backend','model','sha256','python','use_scope'}
+    require(set(config) - {'threads', 'device'} == {'backend','model','sha256','python','use_scope'}
         and config['backend']=='lama-onnx-512' and config['sha256']==MODEL_SHA256
         and config['use_scope']=='private-noncommercial-evaluation', 'unsupported reconstruction configuration/scope')
     lama_threads(config)
+    require(config.get('device', 'cpu') in ('cpu', 'cuda'), 'unsupported LaMa device')
     model=Path(config['model']);python=Path(config['python'])
     require(model.is_absolute() and model.is_file() and not model.is_symlink()
         and model.stat().st_size==MODEL_BYTES,'explicit pinned LaMa model unavailable')
@@ -131,6 +135,10 @@ def request(source,binding,bounds,crop,inference,commit,protected,*,attempt,mode
         'generated_art_is_speculative':True}
     if model and model.get('backend') == 'lama-onnx-512':
         evidence['limits']['threads'] = lama_threads(model)
+        if model.get('device') == 'cuda':
+            # The CUDA driver reserves virtual address space beyond the CPU worker limit.
+            evidence['limits'] = dict(device='cuda', seconds=90, cpu_seconds=90,
+                                      threads=lama_threads(model), gpu_arena_bytes=2*1024**3)
     if model and model.get('backend') == 'sdxl-inpaint':
         evidence.update(seed=42, parameters={'padding':'symmetric to 1024', 'steps':25, 'strength':0.78, 'guidance':6},
                         limits={'seconds':120, 'device':'cuda'})
@@ -183,15 +191,17 @@ class LocalReconstruction:
             worker=Path(__file__).with_name('reconstruction_worker.py')
             threads = str(req['limits'].get('threads', 2))
             env={**os.environ,'OMP_NUM_THREADS':threads,'OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':threads,
-                'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','CUDA_VISIBLE_DEVICES':''}
+                'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'}
+            worker_args = []
             if self.config['backend'] == 'sdxl-inpaint':
                 worker = worker.with_name('sdxl_worker.py')
-                env.pop('CUDA_VISIBLE_DEVICES')
-                if 'CUDA_VISIBLE_DEVICES' in os.environ:
-                    env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
+            elif self.config.get('device') == 'cuda':
+                worker_args.append('cuda')
+            else:
+                env['CUDA_VISIBLE_DEVICES'] = ''
             start=time.monotonic()
-            entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]))'
-            result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory)],env=env,
+            entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]), *sys.argv[3:])'
+            result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory),*worker_args],env=env,
                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=min(req['limits']['seconds'],timeout),check=False)
             if result.returncode:
                 if (directory/'binding-error.json').exists():

@@ -64,22 +64,35 @@ def predict(session, rgb, mask):
     return np.clip(outputs[0][0].transpose(1,2,0)[:h,:w],0,255)
 
 
-def main(directory):
-    # Limits precede native imports/model parsing; CPU execution only.
-    resource.setrlimit(resource.RLIMIT_AS,(6*1024**3,6*1024**3))
-    resource.setrlimit(resource.RLIMIT_CPU,(30,30))
+def main(directory, device="cpu"):
+    if device not in ('cpu', 'cuda'):
+        raise ValueError('unsupported LaMa worker device')
+    if device == 'cpu':
+        resource.setrlimit(resource.RLIMIT_AS,(6*1024**3,6*1024**3))
+    seconds = 90 if device == 'cuda' else 30
+    resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds))
     resource.setrlimit(resource.RLIMIT_FSIZE,(8*1024**2,8*1024**2))
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     import numpy as np
     from PIL import Image
     config,req,rgb,mask=inputs(directory)
+    if config.get('device', 'cpu') != device:
+        raise ValueError('LaMa worker device does not match the validated configuration')
     import onnxruntime as ort
     model=model_bytes(directory,config)
     h,w=mask.shape
     if rgb.shape!=(h,w,3) or not 0<max(h,w)<=512:raise ValueError('invalid native crop')
     options=ort.SessionOptions();options.intra_op_num_threads=req['limits']['threads'];options.inter_op_num_threads=1
     options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
-    started=time.monotonic();session=ort.InferenceSession(model,sess_options=options,providers=['CPUExecutionProvider'])
+    providers = ['CPUExecutionProvider']
+    if device == 'cuda':
+        if 'CUDAExecutionProvider' not in ort.get_available_providers():
+            raise RuntimeError('CUDA LaMa requires onnxruntime-gpu in the configured Python runtime')
+        providers = [('CUDAExecutionProvider', {'use_tf32': '0', 'cudnn_conv_algo_search': 'HEURISTIC',
+                      'cudnn_conv_use_max_workspace': '0', 'gpu_mem_limit': str(req['limits']['gpu_arena_bytes'])})]
+    started=time.monotonic();session=ort.InferenceSession(model,sess_options=options,providers=providers)
+    if device == 'cuda' and session.get_providers()[0] != 'CUDAExecutionProvider':
+        raise RuntimeError('CUDA LaMa could not initialize the GPU provider')
     session.disable_fallback()
     load=time.monotonic()-started;started=time.monotonic()
     prediction=predict(session,rgb,mask)

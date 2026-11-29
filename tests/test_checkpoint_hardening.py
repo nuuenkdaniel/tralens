@@ -84,6 +84,34 @@ class Hardening(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(rec.BindingError):
                 rec.model_identity({**config, 'threads': value})
 
+    def test_cuda_lama_binds_device_and_requires_an_active_gpu_provider(self):
+        config = {'backend': 'lama-onnx-512', 'sha256': rec.MODEL_SHA256, 'config_revision': 'cfg',
+                  'device': 'cuda'}
+        crop = np.zeros((8, 8, 3), np.uint8)
+        mask = np.ones(crop.shape[:2], bool)
+        req = rec.request({'size': [8, 8]}, {'member_ids': [1], 'request_revision': 'r', 'text': 'Go'},
+                          [0, 0, 8, 8], crop, mask, mask, ~mask, model=rec.model_identity(config), attempt=0)
+        self.assertEqual(req['limits']['device'], 'cuda')
+        self.assertEqual(req['model']['device'], 'cuda')
+        with self.assertRaises(rec.BindingError):
+            rec.model_identity({**config, 'device': 'typo'})
+        ort = SimpleNamespace(SessionOptions=SimpleNamespace, ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL=0),
+                              InferenceSession=Mock(), get_available_providers=Mock())
+        with patch.dict(sys.modules, {'onnxruntime': ort}), patch.object(worker.resource, 'setrlimit'), \
+                patch.object(worker, 'inputs', return_value=(config, req, crop, mask)), \
+                patch.object(worker, 'model_bytes', return_value=b'synthetic'):
+            ort.get_available_providers.return_value = ['CPUExecutionProvider']
+            with self.assertRaisesRegex(RuntimeError, 'requires onnxruntime-gpu'):
+                worker.main(self.root, 'cuda')
+            ort.InferenceSession.assert_not_called()
+            ort.get_available_providers.return_value = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            ort.InferenceSession.return_value.get_providers.return_value = ['CPUExecutionProvider']
+            with self.assertRaisesRegex(RuntimeError, 'could not initialize'):
+                worker.main(self.root, 'cuda')
+            settings = ort.InferenceSession.call_args.kwargs['providers'][0]
+            self.assertEqual(settings[0], 'CUDAExecutionProvider')
+            self.assertEqual(settings[1]['use_tf32'], '0')
+
     def test_disk_full_before_replace_preserves_old_checkpoint(self):
         path=self.root/'checkpoint.json';_atomic_json(path,{'stage':'complete'})
         before=path.read_bytes()

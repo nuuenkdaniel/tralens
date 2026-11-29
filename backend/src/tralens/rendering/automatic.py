@@ -1449,8 +1449,15 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
     if removal_policy!='legacy':
         add('transcript.json',(n.canonical(report['transcript'])+'\n').encode())
     if visibility_policy == 'always-show':
-        for name, value in (('patch',patch_layer),('fallback-text',fallback_text),('native-text',native_text),('native-composite',native_composite)):
-            png(name+'.png',value)
+        png('patch.png', patch_layer)
+        png('fallback-text.png', fallback_text)
+        no_overlay = not display_mask.any()
+        for name, native, final in (('text', native_text, text), ('composite', native_composite, composite)):
+            filename = 'native-' + name + '.png'
+            if no_overlay and (native is final or native == final):
+                add(filename, blobs[name + '.png'])
+            else:
+                png(filename, native)
         png('fallback-mask.png',Image.fromarray(display_mask.astype(np.uint8)*255))
         for i,(patch,lettering,xy) in display_tiles.items():
             for suffix,tile in (('patch',patch),('text',lettering)):

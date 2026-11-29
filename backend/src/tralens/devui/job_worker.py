@@ -20,6 +20,14 @@ def main(request):
     doc=json.loads(request.read_bytes())
     policy = doc['job']['options'].get('reconstruction_policy')
     gpu_enabled = policy == 'sdxl' or (policy == 'auto' and doc['config'].get('sdxl_config'))
+    lama_config = doc['config'].get('reconstruction_config')
+    if (not gpu_enabled and doc['job']['options'].get('mode') == 'render'
+            and policy in ('auto', 'lama') and lama_config):
+        with Path(lama_config).open('rb') as stream:
+            data = stream.read(16385)
+        if len(data) <= 16384:
+            lama = json.loads(data)
+            gpu_enabled = lama.get('backend') == 'lama-onnx-512' and lama.get('device') == 'cuda'
     if not gpu_enabled:
         resource.setrlimit(resource.RLIMIT_AS,(12*1024**3,12*1024**3))
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]))

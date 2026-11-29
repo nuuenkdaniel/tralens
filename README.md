@@ -237,6 +237,8 @@ The image includes DejaVu Sans and Comic Neue. It uses the pinned PaddleOCR dete
 
 If you configure LaMa, its model JSON accepts an optional `"threads": 4` setting for CPU inference. The default is 2 and the supported range is 1–4. This also applies when Auto selects LaMa.
 
+To run LaMa on an NVIDIA GPU, set `"device": "cuda"` in the JSON passed to `--reconstruction-config`. Point its `python` field at a separate Python environment containing NumPy, Pillow, and `onnxruntime-gpu==1.23.2`. The worker needs access to the GPU and compatible CUDA 12 and cuDNN 9 libraries. In Docker, those paths and libraries must be available inside the reader container and the reader service needs GPU access. The default device is CPU. The first CUDA repair can take longer while the driver builds its cache. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
 ## Security policy
 
 The Tralens beta supports one owner per Linux instance and optional reader accounts with private libraries. Set `TRALENS_REGISTRATION=closed` before exposing a personal server to other people. Each registered reader can consume local inference and storage capacity. The reader and Ollama should bind to loopback. For remote access, use an SSH tunnel or configure the reader's HTTPS owner mode behind a reverse proxy. See the [self-hosting guide](#remote-access-over-https).
