@@ -83,11 +83,46 @@ class PlacementTests(unittest.TestCase):
         from PIL import ImageFont
         from tralens.rendering.compact_lettering import wrap
         font = ImageFont.truetype(BytesIO(self.font), 24)
-        for word in ('understand.', 'Yaginari,', 'Wait!'):
+        for word in ('understand.', 'Yaginari,', 'Wait!', 'Everything...', 'Really?!', 'Wait!”'):
             lines = wrap(word, font, font.getlength(word[:-1]))
             self.assertEqual(''.join(lines), word)
             self.assertTrue(lines[-1][0].isalpha())
             self.assertGreater(len(lines[-1]), 1)
+
+    def test_displaced_paragraph_fits_its_own_paper_and_respects_neighboring_ink(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering import compact_lettering
+
+        clean = np.full((150,260,3), (82,60,45), np.uint8)
+        clean[18:125, 28:192] = 255
+        clean[:, 225:] = 255
+        blocked = np.zeros(clean.shape[:2], bool)
+        blocked[18:40, 28:68] = True
+        options = dict(font=ImageFont.truetype(BytesIO(self.font), 17), align='center', stroke_width=2)
+        bounds = (48,42,155,98)
+        for angle in (None, -13):
+            result = compact_lettering.on_source_paper(clean, blocked, bounds, 'Doors open\nat nine.\nCome in!',
+                                                       options, 17, angle)
+            self.assertIsNotNone(result)
+            tile, (x,y), _ = result
+            alpha = np.asarray(tile.getchannel('A')) != 0
+            area = np.s_[y:y+tile.height, x:x+tile.width]
+            self.assertTrue((clean[area][alpha] == 255).all())
+            self.assertFalse((blocked[area] & alpha).any())
+            self.assertLess(x+tile.width, 192)
+        target = 'Doors open at nine. Come in!'
+        lines = ['Doors open ', 'at nine. ', 'Come in!']
+        far = ((198, 127), (60, 22), (0,0), 'Doors open\nat nine.\nCome in!', options,
+               dict(lines=lines, original_text=target, size=17))
+        with patch.object(compact_lettering, 'fit', return_value=far):
+            _, proof = compact_lettering.letters(clean, bounds, blocked, target, self.font,
+                                                dict(min_size=17, readability_floor=17))
+        self.assertEqual(proof['placement_policy'], 'source_balloon_paper')
+        self.assertEqual(''.join(proof['lines']), target)
+        self.assertLess(proof['ink_bounds'][2], 192)
+        blocked[:, :192] = True
+        self.assertIsNone(compact_lettering.on_source_paper(clean, blocked, bounds, 'No room', options, 17, None))
 
     def test_short_balloon_spill_keeps_backing_only_over_busy_art(self):
         from io import BytesIO
