@@ -152,6 +152,12 @@ def decide(rows, *, image=None, related=(), panel=False, atlas=False, timeout=18
         prompt += (f'For causal questions in IDs {causal_questions}, preserve omitted actors. '
                    'Only supply a specific person if the scene identifies them. Otherwise use a natural '
                    'fragment or indefinite subject. ')
+    if language == "Korean":
+        from .rendition import comic_dialogue_guide
+        for row in rows:
+            cue = comic_dialogue_guide(language, row['ocr'])
+            if cue:
+                prompt += f"For target ID {row['id']}: {cue}"
     with tempfile.TemporaryDirectory(prefix='tralens-luna-') as temp:
         root = Path(temp)
         paths = []
