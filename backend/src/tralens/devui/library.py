@@ -552,7 +552,11 @@ class Library:
         from ..scheduling import remote_state_path
         from ..translation.runtime import local_endpoint
         fence = remote_state_path(local_endpoint(self.app.config.endpoint))
+        pause = self.app.root / "queue.paused"
         while not self.stopped.is_set():
+            if pause.exists():
+                self.stopped.wait(2)
+                continue
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 if fence.exists():

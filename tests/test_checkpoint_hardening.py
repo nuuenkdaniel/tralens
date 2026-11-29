@@ -35,7 +35,7 @@ class Hardening(unittest.TestCase):
 
     def test_worker_rejects_decoded_pixel_mask_and_model_drift_before_loading(self):
         rgb=np.full((32,40,3),180,np.uint8);mask=np.zeros((32,40),bool);mask[8:20,10:22]=True
-        protected=np.zeros_like(mask);config={'backend':'lama-onnx-512','sha256':rec.MODEL_SHA256,'config_revision':'config'}
+        protected=np.zeros_like(mask);config={'backend':'lama-onnx-512','sha256':rec.MODEL_SHA256,'config_revision':'config','threads':4}
         request=rec.request({'size':[40,32],'sha256':'source'},
             {'member_ids':[1],'request_revision':'translation','text':'Exact'},[0,0,40,32],rgb,mask,mask,protected,
             attempt=0,model=rec.model_identity(config))
@@ -61,10 +61,11 @@ class Hardening(unittest.TestCase):
         runtime=SimpleNamespace(SessionOptions=SimpleNamespace,ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL=0),
             InferenceSession=Mock(return_value=session),__version__='synthetic')
         with patch.dict(sys.modules,{'onnxruntime':runtime}),patch.object(worker.resource,'setrlimit'), \
-                patch.object(worker,'model_bytes',return_value=b'synthetic-model'):
+                patch.object(worker,'model_bytes',return_value=(b'synthetic-model', 'stamp')):
             worker.main(self.root)
         metadata=json.loads((self.root/'result.json').read_bytes())
         self.assertEqual(metadata['output_pixels_sha256'],rec.pixels_hash(np.full_like(rgb,123)))
+        self.assertEqual(runtime.InferenceSession.call_args.kwargs["sess_options"].intra_op_num_threads, 4)
         self.assertEqual(session.run.call_count,2)
         self.assertEqual(metadata['views'],['native','horizontal_reflection'])
         for file in ('input','mask','commit','protected'):
@@ -74,6 +75,107 @@ class Hardening(unittest.TestCase):
         write();doc=json.loads((self.root/'request.json').read_text());doc['config']['sha256']='foreign'
         (self.root/'request.json').write_text(json.dumps(doc))
         with self.assertRaises(rec.BindingError):worker.inputs(self.root)
+
+    def test_lama_thread_budget_preserves_old_requests_and_rejects_invalid_settings(self):
+        config = {'backend': 'lama-onnx-512', 'sha256': rec.MODEL_SHA256, 'config_revision': 'config'}
+        self.assertEqual(rec.model_identity(config), config)
+        self.assertEqual(rec.lama_threads(config), 2)
+        for value in (0, 5, True, '4', 2.5):
+            with self.subTest(value=value), self.assertRaises(rec.BindingError):
+                rec.model_identity({**config, 'threads': value})
+
+    def test_cuda_lama_binds_device_and_requires_an_active_gpu_provider(self):
+        config = {'backend': 'lama-onnx-512', 'sha256': rec.MODEL_SHA256, 'config_revision': 'cfg',
+                  'device': 'cuda'}
+        crop = np.zeros((8, 8, 3), np.uint8)
+        mask = np.ones(crop.shape[:2], bool)
+        req = rec.request({'size': [8, 8]}, {'member_ids': [1], 'request_revision': 'r', 'text': 'Go'},
+                          [0, 0, 8, 8], crop, mask, mask, ~mask, model=rec.model_identity(config), attempt=0)
+        self.assertEqual(req['limits']['device'], 'cuda')
+        self.assertEqual(req['model']['device'], 'cuda')
+        with self.assertRaises(rec.BindingError):
+            rec.model_identity({**config, 'device': 'typo'})
+        ort = SimpleNamespace(SessionOptions=SimpleNamespace, ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL=0),
+                              InferenceSession=Mock(), get_available_providers=Mock())
+        with patch.dict(sys.modules, {'onnxruntime': ort}), patch.object(worker.resource, 'setrlimit'), \
+                patch.object(worker, 'inputs', return_value=(config, req, crop, mask)), \
+                patch.object(worker, 'model_bytes', return_value=(b'synthetic', 'stamp')):
+            ort.get_available_providers.return_value = ['CPUExecutionProvider']
+            with self.assertRaisesRegex(RuntimeError, 'requires onnxruntime-gpu'):
+                worker.main(self.root, 'cuda')
+            ort.InferenceSession.assert_not_called()
+            ort.get_available_providers.return_value = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+            ort.InferenceSession.return_value.get_providers.return_value = ['CPUExecutionProvider']
+            with self.assertRaisesRegex(RuntimeError, 'could not initialize'):
+                worker.main(self.root, 'cuda')
+            settings = ort.InferenceSession.call_args.kwargs['providers'][0]
+            self.assertEqual(settings[0], 'CUDAExecutionProvider')
+            self.assertEqual(settings[1]['use_tf32'], '0')
+
+    def test_warm_lama_validates_each_crop_and_runs_both_views(self):
+        config = {'device': 'cpu', 'sha256': rec.MODEL_SHA256}
+        rgb = np.zeros((32, 40, 3), np.uint8)
+        mask = np.zeros(rgb.shape[:2], bool)
+        session = Mock()
+        session.get_providers.return_value = ['CPUExecutionProvider']
+        cache = {}
+        with patch.dict(sys.modules, {'onnxruntime': SimpleNamespace(__version__='test')}), \
+                patch.object(worker, 'inputs') as inputs, \
+                patch.object(worker, 'model_bytes', return_value=(b'weights', 'stamp')) as weights, \
+                patch.object(worker, 'open_session', return_value=session) as create, \
+                patch.object(worker, 'predict', side_effect=lambda _, img, mask: img.astype(np.float32)) as predict:
+            for i in range(2):
+                rgb.fill(i)
+                inputs.return_value = config, {'limits': {}, 'revision': str(i)}, rgb, mask
+                worker.run_region(self.root, 'cpu', cache)
+                meta = json.loads((self.root/'result.json').read_text())
+                self.assertEqual(meta['request_revision'], str(i))
+                self.assertEqual(meta['output_pixels_sha256'], rec.pixels_hash(rgb))
+                self.assertEqual(meta['session_reused'], bool(i))
+            weights.side_effect = ValueError('changed model')
+            with self.assertRaisesRegex(ValueError, 'changed model'):
+                worker.run_region(self.root, 'cpu', cache)
+        create.assert_called_once()
+        self.assertEqual(inputs.call_count, 3)
+        self.assertEqual(predict.call_count, 4)
+
+    def test_warm_weights_detect_replacement_even_with_same_size_and_mtime(self):
+        path = self.root/'model'
+        path.write_bytes(b'first')
+        config = {'model': str(path), 'sha256': rec.MODEL_SHA256}
+        stat = path.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        self.assertEqual(worker.model_bytes(self.root, config, stamp), (None, stamp))
+        replacement = self.root/'replacement'
+        replacement.write_bytes(b'other')
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(path)
+        with self.assertRaisesRegex(ValueError, 'model bytes changed'):
+            worker.model_bytes(self.root, config, stamp)
+        self.assertTrue((self.root/'binding-error.json').exists())
+
+    def test_page_worker_reaps_on_timeout_and_restarts_for_next_crop(self):
+        script = self.root/'fake_worker.py'
+        script.write_text("import socket, time\ndef serve(fd, device):\n"
+                          "    with socket.socket(fileno=fd) as sock, sock.makefile('rb') as requests:\n"
+                          "        for line in requests:\n"
+                          "            if b'stall' in line: time.sleep(30)\n"
+                          "            sock.sendall(b'K')\n")
+        with rec.page_backend({'backend': 'lama-onnx-512'}) as backend:
+            page = backend.worker
+            def run(name, limit):
+                page.run(sys.executable, script, 'cpu', os.environ, self.root/name, limit)
+            run('first', 5)
+            first = page.process
+            run('second', 5)
+            self.assertIs(page.process, first)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run('stall', .1)
+            self.assertIsNotNone(first.poll())
+            run('third', 5)
+            last = page.process
+            self.assertIsNot(first, last)
+        self.assertIsNotNone(last.poll())
 
     def test_disk_full_before_replace_preserves_old_checkpoint(self):
         path=self.root/'checkpoint.json';_atomic_json(path,{'stage':'complete'})
