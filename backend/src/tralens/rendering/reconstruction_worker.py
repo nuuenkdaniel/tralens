@@ -39,13 +39,20 @@ def inputs(directory):
         raise rec.BindingError('worker input binding failure') from error
 
 
-def model_bytes(directory,config):
-    model=Path(config['model']).read_bytes()
-    if (config['sha256']!='1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'
-            or len(model)!=208044816 or hashlib.sha256(model).hexdigest()!=config['sha256']):
-        (directory/'binding-error.json').write_text(json.dumps({'error':'model bytes changed'}))
-        raise ValueError('model bytes changed before worker inference')
-    return model
+def model_bytes(directory, config, verified_stamp=None):
+    # The session owns the verified weights. Recheck the file if it changes.
+    with Path(config['model']).open('rb') as weights:
+        stat = os.fstat(weights.fileno())
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if stamp == verified_stamp:
+            return None, stamp
+        if (config['sha256'] == '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'
+                and stat.st_size == 208044816):
+            model = weights.read(stat.st_size + 1)
+            if len(model) == stat.st_size and hashlib.sha256(model).hexdigest() == config['sha256']:
+                return model, stamp
+    (directory/'binding-error.json').write_text(json.dumps({'error':'model bytes changed'}))
+    raise ValueError('model bytes changed before worker inference')
 
 
 def predict(session, rgb, mask):
@@ -101,19 +108,20 @@ def run_region(directory, device, cache):
     if config.get('device', 'cpu') != device:
         raise ValueError('LaMa worker device does not match the validated configuration')
     import onnxruntime as ort
-    model=model_bytes(directory,config)
     key = (config, req['limits'])
     reused = bool(cache)
     load = 0.
+    if reused and cache['key'] != key:
+        raise ValueError('LaMa session configuration changed')
+    model, stamp = model_bytes(directory, config, cache.get('stamp'))
     if reused:
-        if cache['key'] != key:
-            raise ValueError('LaMa session configuration changed')
         session = cache['session']
     else:
         started = time.monotonic()
         session = open_session(ort, model, req, device)
         load = time.monotonic() - started
         cache.update(key=key, session=session)
+    cache['stamp'] = stamp
     del model
     started = time.monotonic()
     prediction=predict(session,rgb,mask)
