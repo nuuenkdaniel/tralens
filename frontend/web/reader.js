@@ -1699,17 +1699,11 @@ async function runImport(item, retry = false) {
   clearImport(true);
   toast("Added to your library.");
   try {
-    await refresh(true);
+    await refresh();
   } catch {
     if (config) toast("Added to your library. Reconnect to see your pages.");
     schedulePoll();
     return;
-  }
-  const book = catalog.books.find(b => b.id === added.book);
-  const chapter = book?.chapters.find(c => c.id === added.chapter);
-  if (chapter?.pages.length && !pendingImport && route()[0] !== "queue" && location.hash === item.route && !sheet.open) {
-    history.replaceState(null, "", "#book/" + book.id);
-    location.hash = readURL(book, chapter.pages[0]);
   }
 }
 $("#import-stop").onclick = () => {
@@ -1744,15 +1738,15 @@ document.addEventListener("submit", async (e) => {
         return;
       }
       closeSheet();
-      location.hash = "queue";
-      try { await refresh(true); } catch (err) { toast(err.message); }
+      toast("Upload queued.");
+      try { await refresh(); } catch (err) { toast(err.message); }
       return;
     }
     const form = new FormData();
     form.append("metadata", JSON.stringify(metadata));
     draft.files.forEach(f => form.append("page", f.file));
     const item = {id, form, name: catalog.books.find(b => b.id === draft.book)?.title || draft.title,
-      chapter: draft.chapter, route: location.hash};
+      chapter: draft.chapter};
     closeSheet();
     if (!pendingImport) return runImport(pendingImport = item);
     webUploads.push(item);
@@ -1761,8 +1755,7 @@ document.addEventListener("submit", async (e) => {
       failedUploads.push(pendingImport);
       clearImport(true);
     }
-    location.hash = "queue";
-    render();
+    if (route()[0] === "queue") render();
     return toast("Upload queued.");
   }
   const button = e.target.querySelector('button:not([type="button"])');
