@@ -518,7 +518,7 @@ def preflight_automatic(*, image, fonts, font_id=None, min_size=16, max_size=28,
     return checked
 
 
-def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, max_size=28, max_title_size=None, enforce_min_size=False, max_units=None, background_method='auto', text_mask_model=None, render_policy='best-effort', replacement_policy='all', min_ocr_confidence=None, layout_policy='source-local', cleanup_policy='native', plan_localization=False, visibility_policy='replacement-only', removal_policy='legacy', reconstruction_policy='classical', reconstruction_config=None, prepared_text_mask=None):
+def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, max_size=28, max_title_size=None, enforce_min_size=False, max_units=None, background_method='auto', text_mask_model=None, render_policy='best-effort', replacement_policy='all', min_ocr_confidence=None, layout_policy='source-local', cleanup_policy='native', plan_localization=False, visibility_policy='replacement-only', removal_policy='legacy', reconstruction_policy='classical', reconstruction_config=None, prepared_text_mask=None, render_diagnostics=True):
     """All current strict translated candidates, with explicit machine skip states."""
     from . import aggressive, reconstruction, visible_translations
     confidence_settings, reconstruction_spec = _render_policies(
@@ -1439,55 +1439,59 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
         stream = BytesIO()
         value.save(stream, format='PNG')
         add(name, stream.getvalue())
-    for name, value in zip(('evidence-preview.json', 'original-file.bin', 'evidence-fonts.json'), contents):
-        add(name, value)
-    for name, value in (('source', rgb), ('clean', clean), ('composite', composite), ('text', text)):
-        png(name+'.png', value)
-    for name,value in recovery_artifacts.items():
-        if isinstance(value,bytes):add(name,value)
-        else:png(name,value)
+    png('composite.png', composite)
     if removal_policy!='legacy':
         add('transcript.json',(n.canonical(report['transcript'])+'\n').encode())
-    if visibility_policy == 'always-show':
-        png('patch.png', patch_layer)
-        png('fallback-text.png', fallback_text)
-        no_overlay = not display_mask.any()
-        for name, native, final in (('text', native_text, text), ('composite', native_composite, composite)):
-            filename = 'native-' + name + '.png'
-            if no_overlay and (native is final or native == final):
-                add(filename, blobs[name + '.png'])
-            else:
-                png(filename, native)
-        png('fallback-mask.png',Image.fromarray(display_mask.astype(np.uint8)*255))
-        for i,(patch,lettering,xy) in display_tiles.items():
-            for suffix,tile in (('patch',patch),('text',lettering)):
-                layer = Image.new('RGBA',rgb.size);layer.paste(tile,xy)
-                png(f'unit-{i:03d}-fallback-{suffix}.png',layer)
-            mask = Image.new('L',rgb.size);mask.paste(patch.getchannel('A'),xy)
-            png(f'unit-{i:03d}-fallback-mask.png',mask)
-    if text_mask is not None:
-        png('text-probability.png', Image.fromarray(text_mask.raw))
-    for name, mask in (('erase-mask', erase_union), ('alpha-mask', np.asarray(text.getchannel('A'))!=0 if visibility_policy=='always-show' else alpha_union), ('protected-mask', protected),
-                       ('cleanup-diff', n.rgb_changed(np.asarray(clean), np.asarray(rgb))),
-                       ('composite-diff', n.rgb_changed(np.asarray(composite), np.asarray(rgb)))):
-        png(name+'.png', Image.fromarray(mask.astype(np.uint8)*255))
-    for i, plan in plans.items():
-        row = report['units'][i]
-        applied = plan.erase if row['status'] == 'automatic_composed' and not row.get('reconstruction',{}).get('status')=='composed_unverified' and not row.get('removal_fallback') else np.zeros_like(plan.erase)
-        masks = {'interior': plan.layout, 'foreground': plan.foreground, 'applied-erase': applied,
-                 'layout': plan.layout, 'obstacles': plan.obstacles}
-        metadata, rasters = n.specimen_rasters(rgb, clean, composite, masks, tiles.get(i))
-        row['specimen'] = metadata
-        for name, raster in rasters.items():
-            png(f'unit-{i:03d}-specimen-{name}.png', raster)
-        for name, mask in (('proposed-erase', plan.erase), ('applied-erase', applied), ('foreground', plan.foreground), ('layout-mask', plan.layout)):
-            png(f'unit-{i:03d}-{name}.png', Image.fromarray(mask.astype(np.uint8)*255))
-        if i in content_masks:
-            png(f'unit-{i:03d}-content-mask.png', content_masks[i].convert('L'))
-        if i in tiles:
-            layer = Image.new('RGBA', rgb.size)
-            layer.paste(tiles[i][0], tiles[i][1])
-            png(f'unit-{i:03d}-text.png', layer)
+    render_diagnostics = (render_diagnostics or preview_doc.get('status') != 'complete'
+                          or report['coverage']['partial_output'] or report.get('display_summary', {}).get('rolled_back'))
+    if render_diagnostics:
+        for name, value in zip(('evidence-preview.json', 'original-file.bin', 'evidence-fonts.json'), contents):
+            add(name, value)
+        for name, value in (('source', rgb), ('clean', clean), ('text', text)):
+            png(name+'.png', value)
+        for name,value in recovery_artifacts.items():
+            if isinstance(value,bytes):add(name,value)
+            else:png(name,value)
+        if visibility_policy == 'always-show':
+            png('patch.png', patch_layer)
+            png('fallback-text.png', fallback_text)
+            no_overlay = not display_mask.any()
+            for name, native, final in (('text', native_text, text), ('composite', native_composite, composite)):
+                filename = 'native-' + name + '.png'
+                if no_overlay and (native is final or native == final):
+                    add(filename, blobs[name + '.png'])
+                else:
+                    png(filename, native)
+            png('fallback-mask.png',Image.fromarray(display_mask.astype(np.uint8)*255))
+            for i,(patch,lettering,xy) in display_tiles.items():
+                for suffix,tile in (('patch',patch),('text',lettering)):
+                    layer = Image.new('RGBA',rgb.size);layer.paste(tile,xy)
+                    png(f'unit-{i:03d}-fallback-{suffix}.png',layer)
+                mask = Image.new('L',rgb.size);mask.paste(patch.getchannel('A'),xy)
+                png(f'unit-{i:03d}-fallback-mask.png',mask)
+        if text_mask is not None:
+            png('text-probability.png', Image.fromarray(text_mask.raw))
+        for name, mask in (('erase-mask', erase_union), ('alpha-mask', np.asarray(text.getchannel('A'))!=0 if visibility_policy=='always-show' else alpha_union), ('protected-mask', protected),
+                           ('cleanup-diff', n.rgb_changed(np.asarray(clean), np.asarray(rgb))),
+                           ('composite-diff', n.rgb_changed(np.asarray(composite), np.asarray(rgb)))):
+            png(name+'.png', Image.fromarray(mask.astype(np.uint8)*255))
+        for i, plan in plans.items():
+            row = report['units'][i]
+            applied = plan.erase if row['status'] == 'automatic_composed' and not row.get('reconstruction',{}).get('status')=='composed_unverified' and not row.get('removal_fallback') else np.zeros_like(plan.erase)
+            masks = {'interior': plan.layout, 'foreground': plan.foreground, 'applied-erase': applied,
+                     'layout': plan.layout, 'obstacles': plan.obstacles}
+            metadata, rasters = n.specimen_rasters(rgb, clean, composite, masks, tiles.get(i))
+            row['specimen'] = metadata
+            for name, raster in rasters.items():
+                png(f'unit-{i:03d}-specimen-{name}.png', raster)
+            for name, mask in (('proposed-erase', plan.erase), ('applied-erase', applied), ('foreground', plan.foreground), ('layout-mask', plan.layout)):
+                png(f'unit-{i:03d}-{name}.png', Image.fromarray(mask.astype(np.uint8)*255))
+            if i in content_masks:
+                png(f'unit-{i:03d}-content-mask.png', content_masks[i].convert('L'))
+            if i in tiles:
+                layer = Image.new('RGBA', rgb.size)
+                layer.paste(tiles[i][0], tiles[i][1])
+                png(f'unit-{i:03d}-text.png', layer)
     if (enforce_min_size and visibility_policy == 'always-show' and removal_policy == 'aggressive'
             and confidence_settings is None and max_units is None):
         from .document import reader_document
@@ -1502,9 +1506,10 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 report['reading_image'] = {'file':'reading.png','height':article.height,'unit_ids':order}
     # Specimen metadata is part of the exact deterministic output revision too.
     report['job_revision'] = n.revision({k: v for k, v in report.items() if k not in ('job_revision', 'artifacts')})
-    page = _report_html(report)
-    n.budget_check(len(page) <= 4*1024*1024, 'automatic report byte budget')
-    add('review.html', page)
+    if render_diagnostics:
+        page = _report_html(report)
+        n.budget_check(len(page) <= 4*1024*1024, 'automatic report byte budget')
+        add('review.html', page)
     report['artifacts'] = {name: n.digest(value) for name, value in blobs.items()}
     manifest = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+'\n').encode()
     n.budget_check(len(manifest) <= 8*1024*1024, 'automatic manifest byte budget')

@@ -438,7 +438,7 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
                  reread_model='qwen3.8:latest', manga_reread_model=None, source_localization=False,
                  visibility_policy='always-show', removal_policy='aggressive', reconstruction_policy='classical',
                   reconstruction_config=None, crop_reader_model=None, ink_column_groups=False, ink_boundary_groups=False,
-                  reader_presentations=False, **preview_options):
+                  reader_presentations=False, render_diagnostics=True, **preview_options):
     """Connect the existing OCR/translation preview to automatic rendering.
 
     Source/translation bindings stay strict; rendering quality follows the chosen
@@ -660,6 +660,7 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
                         raise ValueError('pipeline image/font inputs changed during crop inference')
                 render_preview_sha256 = fingerprint(render_preview)
                 started = time.monotonic()
+                render_options['render_diagnostics'] = render_diagnostics
                 rendered = run_automatic(preview=render_preview, output=output/'rendering', **render_options)
                 if source_localization and not empty_page:
                     report['source_localization'].update(retry_render_seconds=time.monotonic()-started,
@@ -673,9 +674,11 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
                     raise ValueError('rendered output does not bind the original pipeline inputs')
                 report['rendering'] = {'status': 'complete', 'manifest': 'rendering/manifest.json',
                     'manifest_sha256': fingerprint(output/'rendering/manifest.json'),
-                    'composite': 'rendering/composite.png', 'review': 'rendering/review.html',
+                    'composite': 'rendering/composite.png',
                     'coverage': rendered['coverage'], 'background_summary': rendered['background_summary'],
                      'quality_summary': rendered['quality_summary']}
+                if 'review.html' in rendered['artifacts']:
+                    report['rendering']['review'] = 'rendering/review.html'
                 if artwork_only:
                     report['rendering']['outcome'] = 'original_artwork_retained'
                 elif original_labels:

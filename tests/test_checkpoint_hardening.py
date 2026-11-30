@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from tralens import storage,processes,scheduling
-from tralens.devui.jobs import supervise,recover_jobs
+from tralens.devui.jobs import supervise,recover_jobs,tree_bytes
 from tralens.rendering import reconstruction as rec,reconstruction_worker as worker
 from tralens.translation.runtime import OllamaRuntime
 from tralens.translation.workflow import _atomic_json
@@ -32,6 +32,17 @@ class Hardening(unittest.TestCase):
         self.root=Path(self.temp.name)
         self.env=patch.dict(os.environ,{'TRALENS_STATE_ROOT':str(self.root/'state')})
         self.env.start();self.addCleanup(self.env.stop)
+
+    def test_storage_scan_counts_nested_files_and_ignores_symlinks(self):
+        directory = self.root/'library'
+        self.assertEqual(tree_bytes(directory), 0)
+        nested = directory/'page'
+        nested.mkdir(parents=True)
+        (nested/'image.png').write_bytes(b'image')
+        (directory/'input.jpg').write_bytes(b'input')
+        (directory/'linked-file').symlink_to(nested/'image.png')
+        (directory/'linked-directory').symlink_to(nested, target_is_directory=True)
+        self.assertEqual(tree_bytes(directory), 10)
 
     def test_worker_rejects_decoded_pixel_mask_and_model_drift_before_loading(self):
         rgb=np.full((32,40,3),180,np.uint8);mask=np.zeros((32,40),bool);mask[8:20,10:22]=True

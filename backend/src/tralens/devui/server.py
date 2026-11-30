@@ -56,6 +56,7 @@ class Config:
     sdxl_config: Path | None = None
     reader_mode: bool = False
     frontier_provider: str = "chatgpt"
+    render_diagnostics: bool = False
 
 
 def options(value, *, render_enabled):
@@ -198,6 +199,7 @@ def execute_job(config, job):
             source_localization=settings.get('source_localization', False),
             visibility_policy=settings.get('visibility_policy', 'replacement-only'),
             removal_policy=settings.get('removal_policy','legacy'),
+            render_diagnostics=not config.reader_mode or config.render_diagnostics,
             reconstruction_policy=reconstruction,
             reconstruction_config=model_configs if reconstruction == 'auto' else model_configs.get(reconstruction),
             text_mask_model=config.text_mask_model,
