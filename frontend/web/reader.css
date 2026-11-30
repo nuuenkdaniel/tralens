@@ -958,15 +958,7 @@ select:hover:not(:disabled) {
 
 .offline-library { padding: 1rem; box-sizing: border-box; width: min(100vw, 52rem); max-height: 100dvh; overflow: auto; }
 .offline-library h1, .offline-library h2 { margin-block: .4em; }
-.offline-library:has(.offline-reader) { width: 100%; max-width: none; height: 100%; max-height: none; margin: 0; border: 0; border-radius: 0; padding: 0; }
-.offline-reader { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.offline-reader header, .offline-reader footer { padding: .6rem 1rem; gap: .5rem; }
-.offline-reader header b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.offline-canvas { overflow: auto; background: #121616; display: grid; place-items: center; }
-.offline-canvas img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
-.offline-reader footer label { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
 
-@media (max-width: 360px) { .offline-reader footer { padding-inline: .25rem; } }
 
 .choice-field { min-width: 0; padding: 0; margin: 0; border: 0; }
 .choice-field legend { padding: 0; margin-bottom: .4rem; font-size: .9rem; font-weight: 650; }
@@ -999,9 +991,6 @@ select:hover:not(:disabled) {
 }
 .shelf-empty { grid-column: 1 / -1; }
 .offline-library [hidden] { display: none; }
-.offline-reader footer { flex-wrap: nowrap; }
-.offline-reader footer .offline-progress { min-width: 0; flex: 1; display: grid; gap: 0; text-align: center; font-variant-numeric: tabular-nums; }
-.offline-progress input { width: 100%; margin: 0; height: 32px; accent-color: var(--accent); }
 @media (max-width: 620px) {
   :root { font-family: system-ui, sans-serif; }
   button, a.btn, summary { min-height: 48px; }
@@ -1017,7 +1006,6 @@ select:hover:not(:disabled) {
   #sheet { margin: auto auto 0; width: 100%; max-width: none; max-height: 88dvh; border-radius: 18px 18px 0 0; }
   #sheet .dialog-in { padding: 16px 16px max(20px, env(safe-area-inset-bottom)); }
   #sheet .dialog-in > .line:first-child { position: sticky; top: 0; background: var(--panel); z-index: 1; padding-block: 4px; }
-  .offline-progress input { height: 48px; }
   summary { align-content: center; cursor: pointer; }
 }
 
@@ -1053,14 +1041,7 @@ select:hover:not(:disabled) {
   width: min(100%, 1000px);
   max-height: none;
 }
-.offline-canvas:has(img.long-page) {
-  display: block;
-}
-.offline-canvas img.long-page {
-  width: min(100%, 1000px);
-  max-height: none;
-  margin: 0 auto;
-}
+
 
 .translation-info section + section {
   margin-top: 1.25rem;
@@ -1074,3 +1055,25 @@ select:hover:not(:disabled) {
 }
 .translation-info dt { color: var(--muted); }
 .translation-info dd { margin: 0; }
+
+.book-art { position: relative; }
+.unavailable { color: var(--muted); }
+.unavailable img { filter: grayscale(1); opacity: .45; }
+.download-missing {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #17201deb;
+  color: white;
+}
+.offline-state { color: var(--muted); font-size: .875rem; }
+.offline-mode .chapter-tools,
+.offline-mode [data-action="add-chapter"],
+.offline-mode [data-action="book-menu"],
+.offline-mode [data-action="download-book"],
+.offline-mode .reader .seg { display: none; }

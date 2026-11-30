@@ -21,6 +21,7 @@ try {
     JSON.parse(localStorage.getItem("tralens-reader") || "{}"),
   );
 } catch {}
+let offlineMode = false, enteringOffline = false;
 let config,
   catalog = { books: [], bytes: 0 },
   query = "",
@@ -76,13 +77,19 @@ const best = (p) => url(p, p.ready ? "translated" : "original");
 const comparisonImage = (p) => url(p, p.reflow ? "aligned" : "translated");
 const thumbnail = (p) => url(p, p.ready ? "translated" : "original", "/thumbnail");
 const readURL = (b, p) => "#read/" + b.id + "/" + p.id;
-const lastPage = (b) =>
-  pagesOf(b).find((p) => p.id === b.position) || pagesOf(b)[0];
+const readableChapters = book => book.chapters.filter(c => !c.unavailable);
+const lastPage = book => {
+  const pages = readableChapters(book).flatMap(c => c.pages);
+  return pages.find(p => p.id === book.position) || pages[0];
+};
+function imageSource(page, onlineURL, cover = "") {
+  return offlineMode ? 'data-offline-page="' + esc(page.id) + '" data-cover="' + esc(cover) + '"' : 'src="' + esc(onlineURL) + '"';
+}
 const route = () => location.hash.slice(1).split("/");
 function current() {
   const [screen, id, pid] = route(),
     book = catalog.books.find((b) => b.id === id);
-  const chapter = book?.chapters.find((c) => c.pages.some((p) => p.id === pid));
+  const chapter = book?.chapters.find((c) => !c.unavailable && c.pages.some((p) => p.id === pid));
   return {
     screen,
     book,
@@ -113,6 +120,7 @@ function toast(message) {
   noticeTimer = setTimeout(() => (notice.textContent = ""), 4500);
 }
 async function api(path, body, reconnect = true, send = fetch) {
+  if (offlineMode && path !== "config") throw Error("Connect to your server to use this feature.");
   const opts =
     body === undefined
       ? {}
@@ -121,7 +129,7 @@ async function api(path, body, reconnect = true, send = fetch) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  if (path === "config" || path.startsWith("library/imports/")) opts.signal = AbortSignal.timeout(6000);
+  if (path === "config" || (path === "library" && offline) || path.startsWith("library/imports/")) opts.signal = AbortSignal.timeout(6000);
   let res;
   try {
     res = await send("/api/" + path, opts);
@@ -151,20 +159,24 @@ async function api(path, body, reconnect = true, send = fetch) {
     config = fresh;
     return api(path, body, false, send);
   }
-  if (!res.ok) throw Error(data.error || "Server request failed (HTTP " + res.status + "). Try again.");
+  if (!res.ok) {
+    const error = Error(data.error || "Server request failed (HTTP " + res.status + "). Try again.");
+    error.status = res.status;
+    throw error;
+  }
   return data;
 }
 let pollTimer, refreshId = 0;
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (document.hidden || !config) return;
+  if (document.hidden || !config || offlineMode) return;
   const busy = deviceUploads.some(j => ["queued", "uploading"].includes(j.state)) || catalog.books.some(b => b.chapters.some(c =>
     c.pages.some(p => ["queued", "running", "waiting"].includes(p.status))));
   const idleInterval = route()[0] === "queue" ? 6000 : 60000;
   pollTimer = setTimeout(poll, busy ? 2500 : idleInterval);
 }
 async function poll() {
-  if (!config || document.hidden) return schedulePoll();
+  if (!config || document.hidden || offlineMode) return schedulePoll();
   try { await refresh(); }
   catch (err) { toast(err.message); schedulePoll(); }
 }
@@ -177,6 +189,10 @@ async function refresh(force = false) {
     if (id === refreshId && config) {
       deviceUploads = uploads.jobs;
       if (route()[0] === "queue") render();
+      if (offline && !offlineMode && (error.name === "TimeoutError" || error.message.includes("reach your server") || error.status >= 500)) {
+        await enterOffline();
+        return;
+      }
       schedulePoll();
     }
     throw error;
@@ -187,6 +203,9 @@ async function refresh(force = false) {
   const before = current();
   const previous = catalog;
   catalog = data;
+  const catalogChanged = JSON.stringify(previous) !== JSON.stringify(data);
+  if (offline && (force || catalogChanged))
+    offline.cacheCatalog(data, thumbnail).catch(() => {});
   schedulePoll();
   const after = current();
   if (!force && before.page && after.page && $(".reader") &&
@@ -209,7 +228,7 @@ async function refresh(force = false) {
     }
     return;
   }
-  if (force || (uploadsChanged && route()[0] === "queue") || JSON.stringify(previous) !== JSON.stringify(data)) render();
+  if (force || (uploadsChanged && route()[0] === "queue") || catalogChanged) render();
 }
 function translationModel() {
   const terra = "gpt-6.1-terra";
@@ -233,6 +252,9 @@ function privacy() {
     : "Page images and detected text are sent to OpenAI through the account connected to your server.";
 }
 function header(back) {
+  if (offlineMode) return '<header class="hdr"><a class="btn" href="#library">' + icon("book") +
+    'Library</a><span class="grow"></span><span class="offline-state">Offline</span>' +
+    btn("reconnect", "Go online") + '</header>';
   return (
     '<header class="hdr">' +
     (back
@@ -312,13 +334,11 @@ function statusText(pages) {
 function card(b) {
   const pages = pagesOf(b),
     p = lastPage(b),
-    idx = pages.indexOf(p) + 1;
+    idx = pages.findIndex(page => page.id === b.position) + 1;
   return (
-    '<a class="book" href="#book/' +
-    b.id +
-    '"><img loading="lazy" src="' +
-    thumbnail(pages[0]) +
-    '" alt=""><b>' +
+    (p ? '<a class="book" href="#book/' + b.id + '">' : '<div class="book unavailable" aria-disabled="true">') +
+    '<div class="book-art"><img loading="lazy" ' + imageSource(pages[0], thumbnail(pages[0]), b.id) +
+    ' alt="">' + (!p ? '<span class="download-missing" aria-label="Not downloaded">' + icon("ban") + '</span>' : "") + '</div><b>' +
     esc(b.title) +
     "</b><small>" +
     b.chapters.length +
@@ -335,12 +355,12 @@ function card(b) {
         '"></progress>'
       : "") +
     "<small>" +
-    esc(statusText(pages)) +
-    "</small></a>"
+    esc(offlineMode ? (p ? "Available offline" : "Not downloaded") : statusText(pages)) +
+    "</small>" + (p ? "</a>" : "</div>")
   );
 }
 function shelf() {
-  const offlineOnly = offline && prefs.offlineOnly;
+  const offlineOnly = !offlineMode && offline && prefs.offlineOnly;
   const term = query.toLocaleLowerCase();
   const books = catalog.books.filter(book => book.title.toLocaleLowerCase().includes(term) &&
     (!offlineOnly || book.chapters.some(chapter => {
@@ -360,6 +380,7 @@ function shelf() {
   return books.map(card).join("") || '<p class="meta">No matching manga.</p>';
 }
 function library() {
+  if (offlineMode && !catalog.books.length) return header(false) + '<main class="empty"><h1>Your library</h1><p>No saved manga on this device yet.</p></main>';
   if (!catalog.books.length)
     return (
       header(false) +
@@ -368,12 +389,11 @@ function library() {
       '<p class="hint">PNG, JPEG, WebP, PDF, CBZ or ZIP · Drop files here to get started</p></main>'
     );
   const recent = [...catalog.books]
-    .filter((b) => b.position)
+    .filter((b) => b.position && lastPage(b)?.id === b.position)
     .sort((a, b) => b.last_read - a.last_read)[0];
   const hero = recent
-    ? '<section class="hero"><img alt="" src="' +
-      thumbnail(lastPage(recent)) +
-      '"><div><small>Continue reading</small><h2>' +
+    ? '<section class="hero"><img alt="" ' + imageSource(lastPage(recent), thumbnail(lastPage(recent))) +
+      '><div><small>Continue reading</small><h2>' +
       esc(recent.title) +
       '</h2><p class="meta">' +
       esc(
@@ -388,11 +408,11 @@ function library() {
   return (
     header(false) +
     '<main class="wrap"><h1>Your library</h1>' +
-    (offline && prefs.offlineOnly ? "" : hero) +
+    (!offlineMode && offline && prefs.offlineOnly ? "" : hero) +
     '<div class="tools"><div class="library-search"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
     esc(query) +
     '">' +
-    (offline ? '<button type="button" class="offline-filter" data-action="filter-offline" aria-pressed="' +
+    (!offlineMode && offline ? '<button type="button" class="offline-filter" data-action="filter-offline" aria-pressed="' +
       Boolean(prefs.offlineOnly) + '">' + icon(prefs.offlineOnly ? "check" : "download") + 'Downloaded</button>' : '') +
     '</div>' +
     choicesField(
@@ -407,7 +427,7 @@ function library() {
     '</div><div class="grid" id="shelf">' +
     shelf() +
     "</div></main>" +
-    btn("add", "Add manga", "primary fab", "plus")
+    (offlineMode ? "" : btn("add", "Add manga", "primary fab", "plus"))
   );
 }
 function choicesField(key, choices, label) {
@@ -472,7 +492,7 @@ function preferences() {
   return (
     header(true) +
     '<main class="wrap settings"><h1>Settings</h1>' +
-    '<section class="panel fields"><h2>Server</h2><p>' + esc(location.origin) + '</p>' + btn("configure-server", "Change server", "", "server") + '</section>' +
+    '<section class="panel fields"><h2>Server</h2><p>' + esc(location.origin) + '</p>' + btn("configure-server", "Change server", "", "server") + (offline ? btn("work-offline", "Work offline") : "") + '</section>' +
     '<section class="panel fields"><h2>Account</h2><p>Signed in as <b>' + esc(config.username) + '</b></p>' + btn("owner-logout", "Sign out") + "</section>" +
     '<section class="panel fields"><h2>Translation</h2>' +
     field(["translator", "Translation model", translators], translationModel()) +
@@ -532,9 +552,7 @@ function detail(b) {
   const pages = pagesOf(b);
   return (
     header(true) +
-    '<main class="wrap detail"><img class="cover" src="' +
-    thumbnail(pages[0]) +
-    '" alt="' +
+    '<main class="wrap detail"><img class="cover" ' + imageSource(pages[0], thumbnail(pages[0]), b.id) + ' alt="' +
     esc(b.title) +
     ' cover"><div><h1>' +
     esc(b.title) +
@@ -557,7 +575,9 @@ function detail(b) {
     b.chapters
       .map(
         (c) => {
-          const status = statusText(c.pages);
+          if (c.unavailable) return '<article class="chapter-card unavailable" aria-disabled="true"><div class="chapter"><span>' +
+            esc(c.title) + '</span><small>' + icon("ban") + ' Not downloaded</small></div></article>';
+          const status = offlineMode ? (c.pages.length < c.downloadTotal ? c.pages.length + " of " + c.downloadTotal + " saved" : "Available offline") : statusText(c.pages);
           return '<article class="chapter-card"><a class="chapter" href="' +
           readURL(b, c.pages.find((p) => p.id === c.position) || c.pages[0]) +
           '"><span>' +
@@ -598,8 +618,8 @@ root.addEventListener("toggle", (event) => {
   const { book } = current();
   const chapter = book?.chapters.find(c => c.id === list.dataset.chapter);
   if (chapter) list.innerHTML = chapter.pages.map((p, i) =>
-    '<a href="' + readURL(book, p) + '"><img loading="lazy" src="' + thumbnail(p) +
-    '" alt="">Page ' + (i + 1) + '</a>').join("");
+    '<a href="' + readURL(book, p) + '"><img loading="lazy" ' + imageSource(p, thumbnail(p)) +
+    ' alt="">Page ' + (i + 1) + '</a>').join("");
 }, true);
 function pageImage(p, mode) {
   const columns = prefs.layout === "spread" || (view === "compare" && prefs.comparison === "side") ? 2 : 1;
@@ -615,9 +635,8 @@ function pageImage(p, mode) {
     (!documentPage && p.width && p.height
       ? 'width="' + p.width + '" height="' + p.height + '" '
       : "") +
-    'src="' +
-    (translated ? (view === "compare" ? comparisonImage(p) : best(p)) : url(p, "original")) +
-    '" alt="' +
+    imageSource(p, translated ? (view === "compare" ? comparisonImage(p) : best(p)) : url(p, "original")) +
+    ' alt="' +
     esc(p.name) +
     " · " +
     (translated ? "translated" : "original") +
@@ -690,7 +709,7 @@ function reader(b, c, p) {
     '</a><div class="title"><b>' +
     esc(b.title) +
     "</b><small>" +
-    esc(c.title) +
+    esc(c.title) + (offlineMode ? " · Offline" : "") +
     '</small></div><span class="grow"></span><div class="seg">' +
     ["translated", "original", "compare"]
       .map(
@@ -775,7 +794,7 @@ function keepPrepared(sources) {
   }
 }
 function prepareNext(book, chapter, page, canvas) {
-  if (canvas.classList.contains("continuous") || navigator.connection?.saveData) {
+  if (offlineMode || canvas.classList.contains("continuous") || navigator.connection?.saveData) {
     keepPrepared([]);
     return;
   }
@@ -831,6 +850,11 @@ function render() {
   if (!config) return;
   const { screen, book, chapter, page } = current(),
     reading = screen === "read" && page;
+  if (offlineMode && (screen === "read" && !page || screen === "book" && (!book || !lastPage(book)) ||
+      !["library", "read", "book", ""].includes(screen))) {
+    history.replaceState(null, "", "#library");
+    return render();
+  }
   const searchFocused = document.activeElement?.id === "search",
     caret = searchFocused ? $("#search").selectionStart : 0;
   const wipeValue = $("#wipe")?.value;
@@ -908,6 +932,18 @@ function render() {
 function persistPosition(book, page) {
   if (lastFocusPage === page.id) return;
   lastFocusPage = page.id;
+  if (offline) {
+    const chapter = book.chapters.find(c => c.pages.some(p => p.id === page.id));
+    const entry = {book:book.id, chapter:chapter.id, page:page.id, time:Date.now()};
+    const key = positionKey(config.username);
+    const positions = JSON.parse(localStorage.getItem(key) || "{}");
+    positions[chapter.id] = entry;
+    localStorage.setItem(key, JSON.stringify(positions));
+    book.position = chapter.position = page.id;
+    book.last_read = entry.time / 1000;
+    if (!offlineMode) pendingPosition = pendingPosition.then(() => sendPosition(key, entry)).catch(e => toast(e.message));
+    return;
+  }
   pendingPosition = pendingPosition
     .then(() => api("library/position", { book: book.id, page: page.id }))
     .catch((e) => toast(e.message));
@@ -924,8 +960,8 @@ function showChrome() {
 }
 function updateEndLink(book, page) {
   const forward = $('.edge[data-action="next"], .edge[data-action="chapters"]');
-  const atEnd = book.chapters.at(-1).pages.at(-1).id === page.id ||
-    (prefs.layout === "spread" && view !== "compare" && book.chapters.at(-1).pages.at(-2)?.id === page.id);
+  const atEnd = readableChapters(book).at(-1).pages.at(-1).id === page.id ||
+    (prefs.layout === "spread" && view !== "compare" && readableChapters(book).at(-1).pages.at(-2)?.id === page.id);
   forward.dataset.action = atEnd ? "chapters" : "next";
   forward.textContent = atEnd ? "Back to chapters" : "";
   if (atEnd) forward.setAttribute("aria-label", "Back to chapters");
@@ -952,7 +988,7 @@ function goToPage(book, page) {
   const top = previous?.scrollTop;
   render();
   const images = [...$(".canvas").querySelectorAll(".page-image")];
-  if (previous && !previous.classList.contains("continuous") && !$(".continuous") &&
+  if (!offlineMode && previous && !previous.classList.contains("continuous") && !$(".continuous") &&
       images.some(img => !img.complete)) {
     previous.querySelectorAll("[id]").forEach(el => el.removeAttribute("id"));
     previous.inert = true;
@@ -966,12 +1002,13 @@ function goToPage(book, page) {
 function turn(delta, chapterOnly = false) {
   const { book, chapter, page } = current();
   if (!page) return;
+  const chapters = readableChapters(book);
   if (chapterOnly) {
-    const c = book.chapters[book.chapters.indexOf(chapter) + delta];
+    const c = chapters[chapters.indexOf(chapter) + delta];
     if (c) return goToPage(book, c.pages[0]);
     return;
   }
-  const pages = pagesOf(book);
+  const pages = chapters.flatMap(c => c.pages);
   let offset = delta;
   if (prefs.layout === "spread" && view !== "compare") {
     const index = chapter.pages.indexOf(page);
@@ -980,7 +1017,7 @@ function turn(delta, chapterOnly = false) {
     } else if (index > 0) {
       offset = -Math.min(2, index);
     } else {
-      const previous = book.chapters[book.chapters.indexOf(chapter) - 1];
+      const previous = chapters[chapters.indexOf(chapter) - 1];
       offset = previous?.pages.length % 2 === 0 ? -2 : -1;
     }
   }
@@ -1263,6 +1300,8 @@ function menu(kind) {
         btn("delete-confirm", "Delete manga", "danger") +
         "</div>",
     );
+  if (kind === "page-menu" && offlineMode) return modal("Page actions",
+    '<div class="menu-list">' + btn("chapters", "Back to chapters") + btn("fullscreen", "Fullscreen") + '</div>');
   if (kind === "page-menu") {
     const {chapter} = current();
     const index = chapter.pages.indexOf(page);
@@ -1311,6 +1350,12 @@ async function openReading(pageId, point) {
   if (index >= 0) sheet.querySelectorAll(".reading-text li")[index].scrollIntoView({block:"center"});
 }
 async function act(action, pageId) {
+  if (action === "reconnect") return offlineMode ? reconnect() : init();
+  if (action === "work-offline") {
+    await enterOffline();
+    if (offlineMode) sessionStorage.setItem("tralens-work-offline", offlineUser);
+    return;
+  }
   if (action === "book-language" || action === "chapter-language") {
     const {book} = current();
     const chapter = action === "chapter-language" ? book.chapters.find(c => c.id === pageId) : null;
@@ -1336,7 +1381,7 @@ async function act(action, pageId) {
   if (action === "save-offline") {
     const {book} = current();
     const chapter = book?.chapters.find(c => c.id === pageId);
-    if (offline && chapter) return offline.save({id: chapter.id, book: book.title, title: chapter.title, originals: chapter.pages.filter(p => !p.ready).length, urls: chapter.pages.map(best)});
+    if (offline && chapter) return offline.save({id: chapter.id, bookId:book.id, book: book.title, title: chapter.title, originals: chapter.pages.filter(p => !p.ready).length, urls: chapter.pages.map(best)});
     return;
   }
   if (action === "transcript") return openReading(pageId);
@@ -1441,7 +1486,6 @@ async function act(action, pageId) {
     if (document.fullscreenElement) await document.exitFullscreen();
     else await document.documentElement.requestFullscreen();
   }
-  if (action === "reconnect") return init();
 }
 document.addEventListener("click", (e) => {
   const download = e.target.closest("a[download]");
@@ -1843,7 +1887,7 @@ document.addEventListener("dragover", (e) => {
 });
 document.addEventListener("drop", (e) => {
   e.preventDefault();
-  if (!config) return;
+  if (!config || offlineMode) return;
   if (e.dataTransfer.files.length) {
     if (nativeUploads) { toast("Use Choose pages for background uploads."); return; }
     if (!draft) addBook("", e.dataTransfer.files);
@@ -1919,7 +1963,7 @@ addEventListener("hashchange", () => {
   if (sheet.open) closeSheet();
   render();
   if (route()[0] === "queue") poll();
-  if (route()[0] === "downloads") offline?.list().catch(err => toast(err.message));
+  if (!offlineMode && route()[0] === "downloads") offline?.list().catch(err => toast(err.message));
   window.scrollTo(0, 0);
 });
 function accountChanged() {
@@ -1952,12 +1996,18 @@ let offline, offlineUser, shelfFrame;
 function bindDownloads(user) {
   if (!offlineModule) return;
   if (user) localStorage.setItem(offlineKey, user);
-  else localStorage.removeItem(offlineKey);
+  else { localStorage.removeItem(offlineKey); sessionStorage.removeItem("tralens-work-offline"); }
   if (offlineUser === user) return;
+  if (offlineMode) {
+    stopImages?.();
+    offlineMode = false;
+    document.body.classList.remove("offline-mode");
+  }
   offline?.dispose();
   offlineUser = user;
   offline = user ? offlineModule.downloads(user, {
-    escape: esc, notify: toast, direction: () => prefs.direction,
+    escape: esc, notify: toast,
+    openSaved: id => enterOffline(id),
     progressChanged(id, availabilityChanged) {
       if (availabilityChanged && prefs.offlineOnly && $("#shelf") && !shelfFrame) {
         shelfFrame = requestAnimationFrame(() => {
@@ -2156,24 +2206,106 @@ function showCredentials(message = "", setupToken = "") {
     }
   };
 }
-async function init() {
-  root.innerHTML = '<main class="empty"><h1>Connecting to your library…</h1><p>' + esc(location.origin) + '</p></main>';
-  try {
-    if (offlineModule && !navigator.onLine && localStorage.getItem(offlineKey)) throw Error("Offline");
-    config = await api("config");
-    bindDownloads(config.username);
-    if (nativeUploads && !document.hidden) {
-      const user = config.username;
-      const paused = (await nativeUploads.list({user})).jobs.find(j => j.state === "paused");
-      if (paused) await nativeUploads.change({id: paused.id, user, retry: true}).catch(() => {});
+const positionKey = user => "tralens-reading-positions:" + user;
+async function sendPosition(key, entry) {
+  if (offlineMode || !config || positionKey(config.username) !== key) return;
+  await api("library/position", {book:entry.book, page:entry.page});
+  const positions = JSON.parse(localStorage.getItem(key) || "{}");
+  if (positions[entry.chapter]?.time === entry.time && positions[entry.chapter]?.page === entry.page) {
+    positions[entry.chapter].synced = true;
+    localStorage.setItem(key, JSON.stringify(positions));
+  }
+}
+async function syncPositions(user) {
+  const key = positionKey(user);
+  const entries = Object.values(JSON.parse(localStorage.getItem(key) || "{}")).filter(e => !e.synced);
+  if (!entries.length) return;
+  const {books} = await api("library");
+  for (const entry of entries.sort((a,b) => a.time-b.time)) {
+    // Older downloads stored chapter IDs but lacked their parent book ID.
+    const book = books.find(b => b.chapters.some(c => c.id === entry.chapter && c.pages.some(p => p.id === entry.page)));
+    if (!book || (book.last_read || 0) * 1000 > entry.time) {
+      const positions = JSON.parse(localStorage.getItem(key) || "{}");
+      if (positions[entry.chapter]?.time === entry.time) delete positions[entry.chapter];
+      localStorage.setItem(key, JSON.stringify(positions));
+      continue;
     }
-    rememberServer(location.origin);
+    await sendPosition(key, {...entry, book:book.id});
+  }
+}
+let stopImages, reconnecting = false;
+async function enterOffline(chapterId) {
+  if (!offline || enteringOffline) return;
+  enteringOffline = true;
+  const user = offlineUser, downloads = offline;
+  try {
+    const data = await downloads.offlineCatalog();
+    if (downloads !== offline) return;
+    ++refreshId;
+    clearTimeout(pollTimer);
+    if (sheet.open) closeSheet();
+    downloads.back();
+    config = {username:user};
+    loadPreferences();
+    offlineMode = true;
+    document.body.classList.add("offline-mode");
+    stopImages?.();
+    stopImages = offlineModule.displaySavedImages(root, downloads.imageSource);
+    catalog = data;
+    const positions = Object.values(JSON.parse(localStorage.getItem(positionKey(user)) || "{}"));
+    for (const entry of positions.sort((a,b) => a.time-b.time)) {
+      const book = data.books.find(b => b.id === entry.book);
+      const chapter = book?.chapters.find(c => c.id === entry.chapter);
+      if (!chapter?.pages.some(p => p.id === entry.page)) continue;
+      if (!entry.synced || !chapter.position || entry.time >= (book.last_read || 0)*1000) chapter.position = entry.page;
+      if (!entry.synced || entry.time >= (book.last_read || 0)*1000) {
+        book.position = entry.page;
+        book.last_read = entry.time/1000;
+      }
+    }
+    if (chapterId) {
+      const book = data.books.find(b => b.chapters.some(c => c.id === chapterId && !c.unavailable));
+      const chapter = book?.chapters.find(c => c.id === chapterId);
+      if (chapter) location.hash = readURL(book, chapter.pages.find(p => p.id === chapter.position) || chapter.pages[0]);
+    }
+    view = "translated";
+    render();
+  } finally { enteringOffline = false; }
+}
+async function reconnect() {
+  if (!offlineMode || reconnecting) return;
+  reconnecting = true;
+  try {
+    await api("config");
+    sessionStorage.removeItem("tralens-work-offline");
+    location.reload();
+  } catch (err) { if (config) toast(err.message); }
+  finally { reconnecting = false; }
+}
+addEventListener("offline", () => { if (offline && config && !offlineMode) enterOffline().catch(err => toast(err.message)); });
+addEventListener("online", () => { if (!sessionStorage.getItem("tralens-work-offline")) reconnect(); });
+function loadPreferences() {
     try {
       const saved = localStorage.getItem("tralens-reader:" + config.username) ||
         (config.username === "owner" ? localStorage.getItem("tralens-reader") : null);
       prefs = {...defaults, ...JSON.parse(saved || "{}")};
       document.documentElement.dataset.theme = prefs.theme;
     } catch { prefs = {...defaults}; }
+}
+async function init() {
+  root.innerHTML = '<main class="empty"><h1>Connecting to your library…</h1><p>' + esc(location.origin) + '</p></main>';
+  try {
+    if (offlineModule && !navigator.onLine && localStorage.getItem(offlineKey)) throw Error("Offline");
+    config = await api("config");
+    bindDownloads(config.username);
+    if (offline && sessionStorage.getItem("tralens-work-offline") === config.username) return await enterOffline();
+    if (nativeUploads && !document.hidden) {
+      const user = config.username;
+      const paused = (await nativeUploads.list({user})).jobs.find(j => j.state === "paused");
+      if (paused) await nativeUploads.change({id: paused.id, user, retry: true}).catch(() => {});
+    }
+    rememberServer(location.origin);
+    loadPreferences();
     if (!prefs.translator && config.chatgpt_connected && !config.chatgpt_models) {
       try {
         const result = await api("chatgpt/models");
@@ -2187,20 +2319,24 @@ async function init() {
       save();
       toast("Local translation is selected. Choose a GPT model in Settings to connect.");
     }
+    if (offline) await syncPositions(config.username);
     await refresh(true);
-    if (route()[0] === "downloads") await offline?.list();
+    if (!offlineMode && route()[0] === "downloads") await offline?.list();
   } catch (err) {
     if ($("#account-form")) return;
     config = null;
     const remembered = offlineModule && localStorage.getItem(offlineKey);
-    if (remembered) bindDownloads(remembered);
+    if (remembered) {
+      bindDownloads(remembered);
+      try { await enterOffline(); return; } catch { /* Offer reconnection if device storage is unavailable. */ }
+    }
     accountCard("Server unavailable", "Check your connection to " + location.host + " and try again.",
       (offline ? btn("offline-library", "Open downloads", "", "download") : "") +
       '<button type="button" class="primary" id="retry-server">Retry connection</button>' +
       '<button type="button" class="account-switch" id="choose-server">Change server</button>');
     $("#retry-server").onclick = init;
     $("#choose-server").onclick = () => showServerForm();
-    if (offline && await offline.hasSaved().catch(() => false)) await offline.list();
+
   }
 }
 if (location.hash.startsWith("#setup=")) {
