@@ -251,23 +251,32 @@ function privacy() {
     ? "Pages stay on your server. Text is sent to your configured Ollama service."
     : "Page images and detected text are sent to OpenAI through the account connected to your server.";
 }
-function header(back) {
-  if (offlineMode) return '<header class="hdr"><a class="btn" href="#library">' + icon("book") +
-    'Library</a><span class="grow"></span><span class="offline-state">Offline</span>' +
-    btn("reconnect", "Go online") + '</header>';
-  return (
-    '<header class="hdr">' +
-    (back
-      ? '<a href="#library" class="btn">' + icon("chev-l") + "Library</a>"
-      : '<a href="#library" class="brand"><span class="mark">文<b>A</b></span>Tralens</a>') +
-    '<span class="grow"></span>' +
-    (route()[0] === "queue" ? "" : '<a class="btn" href="#queue" aria-label="Queue" title="Queue">' + icon("list") + '<span>Queue</span></a>') +
-    (offline ? '<button type="button" data-action="offline-library" aria-label="Downloads on this device" title="Downloads">' + icon("download") + "<span>Downloads</span></button>" : "") +
+function header(back, title = "", actions = "") {
+  const lead = (back
+    ? '<a href="#library" class="btn icon-btn" aria-label="Library" title="Library">' + icon("chev-l") + '</a>'
+    : title ? "" : '<a href="#library" class="brand"><span class="mark" aria-hidden="true">文<b>A</b></span>Tralens</a>') +
+    (title ? '<h1>' + esc(title) + '</h1>' : "") + '<span class="grow"></span>';
+  if (offlineMode) return '<header class="hdr">' + lead + '<span class="offline-state">Offline</span>' +
+    btn("reconnect", "Go online", "text") + '</header>';
+  return '<header class="hdr">' + lead + actions +
+    '<span class="hdr-links"><a class="btn text" href="#queue">' + icon("list") + 'Queue</a>' +
+    (offline ? btn("offline-library", "Downloads", "text", "download") : "") +
+    '<a class="btn text" href="#settings">' + icon("gear") + 'Settings</a></span>' +
     (!back ? btn("add", "Add manga", "primary wide", "plus") : "") +
-    (route()[0] === "settings" ? "" : '<a class="btn icon-btn" href="#settings" aria-label="Settings">' + icon("gear") + "</a>") +
     ib("theme", "Switch theme", "contrast") +
-    "</header>"
-  );
+    "</header>";
+}
+const activePages = pages => pages.some(p => ["queued", "running", "waiting"].includes(p.status));
+function navigation(current) {
+  const queued = offlineMode ? 0 : catalog.books.reduce((n, b) => n + b.chapters.filter(c => activePages(c.pages)).length, 0) +
+    (nativeUploads ? deviceUploads.length : [pendingImport, ...webUploads, ...failedUploads].filter(Boolean).length);
+  const attrs = key => key === current ? ' aria-current="page"' : "";
+  const link = (key, label, symbol, count = 0) => '<a href="#' + key + '"' + attrs(key) + '><i>' + icon(symbol) +
+    (count ? '<b>' + (count > 99 ? "99+" : count) + '</b>' : "") + '</i>' + label + '</a>';
+  return '<nav class="nav" aria-label="Main">' + link("library", "Library", "book") +
+    (offlineMode ? "" : link("queue", "Queue", "list", queued)) +
+    (offline ? '<button type="button" data-action="offline-library"' + attrs("downloads") + '><i>' + icon("download") + '</i>Downloads</button>' : "") +
+    (offlineMode ? "" : link("settings", "Settings", "gear")) + '</nav>';
 }
 function queueView() {
   const groups = [];
@@ -284,9 +293,9 @@ function queueView() {
       counts.waiting ? counts.waiting + " waiting for the local translator" : "",
       counts.failed ? counts.failed + " failed" : ""].filter(Boolean);
     groups.push({rank: active >= 0 ? 0 : counts.queued ? 1 : 2, order: order.get(chapter.id) ?? Infinity,
-      html: '<li><a href="#book/' + book.id + '"><b>' + esc(book.title) + '</b> · ' + esc(chapter.title) +
-        '</a><small>' + esc(details.join(" · ")) + '</small><progress value="' + (pages.length - pending) +
-        '" max="' + pages.length + '"></progress><small>' + (pages.length - pending) + ' of ' + pages.length + ' processed</small></li>'});
+      html: '<li><a href="#book/' + book.id + '"><b>' + esc(book.title) + '</b><span>' + esc(chapter.title) +
+        '</span></a><progress value="' + (pages.length - pending) + '" max="' + pages.length + '"></progress><small>' +
+        esc(details.join(" · ")) + '</small><small>' + (pages.length - pending) + ' of ' + pages.length + ' processed</small></li>'});
   }
   groups.sort((a,b) => a.rank - b.rank || a.order - b.order);
   const uploads = nativeUploads ? deviceUploads : [pendingImport, ...webUploads, ...failedUploads].filter(Boolean);
@@ -302,14 +311,17 @@ function queueView() {
       nativeUploads && ((j.state === "uploading" && j.percent !== 100) || j.state === "queued") ? action("dismiss-upload", "Stop upload") : "";
     return '<li><b>' + esc(title) + '</b><span>' + esc(j.chapter) + '</span><small>' + esc(status) + '</small>' +
       (progress ? '<progress max="100" value="' + j.percent + '"></progress>' : '') +
-      (buttons ? '<div class="line">' + buttons + '</div>' : '') + '</li>';
+      (buttons ? '<div class="actions">' + buttons + '</div>' : '') + '</li>';
   });
-  const section = (heading, entries) => entries.length ? '<section class="panel"><h2>' + heading +
+  const section = (heading, entries) => entries.length ? '<section><h2 class="section-title">' + heading +
     '</h2><ol class="queue-items">' + entries.join("") + '</ol></section>' : "";
-  return header(true) + '<main class="wrap"><div class="line"><h1>Queue</h1>' + btn("add", "Add manga", "", "plus") +
-    '</div>' + section("Uploads", rows) +
+  const idle = !uploads.length && !groups.length;
+  return header(false, "Queue") + '<main class="wrap queue">' + section("Uploads", rows) +
     section("Translation", groups.map(g => g.html)) +
-    (!uploads.length && !groups.length ? '<p class="meta">No uploads or translations in your queue.</p>' : "") + '</main>';
+    (idle ? '<div class="blank"><span class="empty-mark">' + icon("check") + '</span><h2>Nothing in the queue</h2>' +
+      '<p>No uploads or translations in your queue.</p>' + btn("add", "Add manga", "primary", "plus") + '</div>'
+      : '<p class="actions section-title">' + btn("add", "Add manga", "", "plus") + '</p>') +
+    '</main>' + navigation("queue");
 }
 
 function statusText(pages) {
@@ -335,17 +347,19 @@ function card(b) {
   const pages = pagesOf(b),
     p = lastPage(b),
     idx = pages.findIndex(page => page.id === b.position) + 1;
+  const failed = pages.filter(page => page.status === "failed").length;
+  const working = pages.filter(page => ["queued", "running"].includes(page.status)).length;
+  const [tone, state] = offlineMode ? ["", p ? "Available offline" : "Not downloaded"]
+    : failed ? ["bad", failed + " failed"]
+    : working ? ["busy", "Translating " + (pages.length - working) + "/" + pages.length]
+    : pages.some(page => page.status === "waiting") ? ["busy", "Waiting"] : ["", ""];
   return (
     (p ? '<a class="book" href="#book/' + b.id + '">' : '<div class="book unavailable" aria-disabled="true">') +
     '<div class="book-art"><img loading="lazy" ' + imageSource(pages[0], thumbnail(pages[0]), b.id) +
     ' alt="">' + (!p ? '<span class="download-missing" aria-label="Not downloaded">' + icon("ban") + '</span>' : "") + '</div><b>' +
     esc(b.title) +
     "</b><small>" +
-    b.chapters.length +
-    " ch. · " +
-    (b.position ? "Page " + idx + " of " : "") +
-    pages.length +
-    (b.position ? "" : " pages") +
+    (b.position ? "Page " + idx + " of " + pages.length : pages.length + (pages.length === 1 ? " page" : " pages")) +
     "</small>" +
     (b.position
       ? '<progress class="bar" value="' +
@@ -354,9 +368,7 @@ function card(b) {
         pages.length +
         '"></progress>'
       : "") +
-    "<small>" +
-    esc(offlineMode ? (p ? "Available offline" : "Not downloaded") : statusText(pages)) +
-    "</small>" + (p ? "</a>" : "</div>")
+    '<small class="' + tone + '">' + esc(state) + "</small>" + (p ? "</a>" : "</div>")
   );
 }
 function shelf() {
@@ -380,64 +392,48 @@ function shelf() {
   return books.map(card).join("") || '<p class="meta">No matching manga.</p>';
 }
 function library() {
-  if (offlineMode && !catalog.books.length) return header(false) + '<main class="empty"><h1>Your library</h1><p>No saved manga on this device yet.</p></main>';
+  if (offlineMode && !catalog.books.length) return header(false) + '<main class="empty"><span class="empty-mark">' +
+    icon("download") + '</span><h1>Your library</h1><p class="meta">No saved manga on this device yet.</p></main>' + navigation("library");
   if (!catalog.books.length)
     return (
       header(false) +
-      '<main class="empty"><h1>Your library is <em>empty</em></h1><p class="meta">Add Japanese, Chinese, or Korean comics to read them in English, side by side with the originals.</p>' +
+      '<main class="empty"><span class="empty-mark">' + icon("book") + '</span><h1>Your library is empty</h1><p class="meta">Add Japanese, Chinese, or Korean comics to read them in English, side by side with the originals.</p>' +
       btn("add", "Add manga", "primary", "plus") +
-      '<p class="hint">PNG, JPEG, WebP, PDF, CBZ or ZIP · Drop files here to get started</p></main>'
+      '<p class="hint">PNG, JPEG, WebP, PDF, CBZ or ZIP' + (nativeUploads ? "" : " · Drop files here to get started") + '</p></main>' +
+      navigation("library")
     );
   const recent = [...catalog.books]
     .filter((b) => b.position && lastPage(b)?.id === b.position)
     .sort((a, b) => b.last_read - a.last_read)[0];
-  const hero = recent
-    ? '<section class="hero"><img alt="" ' + imageSource(lastPage(recent), thumbnail(lastPage(recent))) +
-      '><div><small>Continue reading</small><h2>' +
-      esc(recent.title) +
-      '</h2><p class="meta">' +
-      esc(
-        recent.chapters.find((c) => c.pages.includes(lastPage(recent))).title,
-      ) +
-      '</p><a class="btn primary" href="' +
-      readURL(recent, lastPage(recent)) +
-      '">' +
-      icon("play") +
-      "Resume</a></div></section>"
-    : "";
+  let hero = "";
+  if (recent) {
+    const page = lastPage(recent), chapter = recent.chapters.find((c) => c.pages.includes(page));
+    hero = '<a class="hero" href="' + readURL(recent, page) + '"><img alt="" ' + imageSource(page, thumbnail(page)) +
+      '><div><small>Continue reading</small><b>' + esc(recent.title) + '</b><span>' + esc(chapter.title) +
+      ' · Page ' + (chapter.pages.indexOf(page) + 1) + '</span></div><i aria-hidden="true">' + icon("play") + '</i></a>';
+  }
+  const sorts = [["recent", "Recently read"], ["added", "Recently added"], ["title", "Title"]];
   return (
     header(false) +
-    '<main class="wrap"><h1>Your library</h1>' +
-    (!offlineMode && offline && prefs.offlineOnly ? "" : hero) +
-    '<div class="tools"><div class="library-search"><input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
+    '<main class="wrap"><h1 class="sr">Your library</h1>' +
+    '<div class="tools"><label class="search">' + icon("search") +
+    '<input id="search" type="search" aria-label="Search manga" placeholder="Search your library" value="' +
     esc(query) +
-    '">' +
+    '"></label><div class="chips"><label class="chip-select"><span class="sr">Sort library</span><select data-pref="sort">' +
+    sorts.map(([value, text]) => '<option value="' + value + '"' + (prefs.sort === value ? " selected" : "") + '>' + text + '</option>').join("") +
+    '</select></label>' +
     (!offlineMode && offline ? '<button type="button" class="offline-filter" data-action="filter-offline" aria-pressed="' +
       Boolean(prefs.offlineOnly) + '">' + icon(prefs.offlineOnly ? "check" : "download") + 'Downloaded</button>' : '') +
-    '</div>' +
-    choicesField(
-      "sort",
-      [
-        ["recent", "Recently read"],
-        ["added", "Recently added"],
-        ["title", "Title"],
-      ],
-      "Sort library",
-    ) +
-    '</div><div class="grid" id="shelf">' +
+    '</div></div>' +
+    (!offlineMode && offline && prefs.offlineOnly ? "" : hero) +
+    '<div class="grid" id="shelf">' +
     shelf() +
     "</div></main>" +
-    (offlineMode ? "" : btn("add", "Add manga", "primary fab", "plus"))
+    (offlineMode ? "" : btn("add", "Add manga", "primary fab", "plus")) +
+    navigation("library")
   );
 }
-function choicesField(key, choices, label) {
-  return '<fieldset class="choice-field"><legend>' + esc(label) + '</legend><div class="choices">' +
-    choices.map(([value, text, unavailable]) =>
-      '<label><input type="radio" data-pref="' + key + '" name="pref-' + key + '" value="' + esc(value) + '"' +
-      (prefs[key] === value ? ' checked' : '') + (unavailable ? ' disabled' : '') + '><span>' +
-      esc(text) + (unavailable ? ' · unavailable' : '') + '</span></label>'
-    ).join('') + '</div></fieldset>';
-}
+
 const readingFields = [
   [
     "direction",
@@ -489,54 +485,58 @@ function preferences() {
     ["gpt-6-luna", "GPT-6 Luna"],
     ["gpt-6.2-sol", "GPT-6.2 Sol"],
   ].filter(([id]) => id === "local" || !config.chatgpt_models || config.chatgpt_models.includes(id));
+  const section = (title, content) => '<h2 class="section-title">' + title + '</h2><section class="panel">' + content + '</section>';
+  const rowAction = (action, label, symbol, cls = "") => btn(action, label, "row-action " + cls, symbol);
   return (
-    header(true) +
-    '<main class="wrap settings"><h1>Settings</h1>' +
-    '<section class="panel fields"><h2>Server</h2><p>' + esc(location.origin) + '</p>' + btn("configure-server", "Change server", "", "server") + (offline ? btn("work-offline", "Work offline") : "") + '</section>' +
-    '<section class="panel fields"><h2>Account</h2><p>Signed in as <b>' + esc(config.username) + '</b></p>' + btn("owner-logout", "Sign out") + "</section>" +
-    '<section class="panel fields"><h2>Translation</h2>' +
-    field(["translator", "Translation model", translators], translationModel()) +
-    '<p class="hint">' +
-    esc(privacy()) +
-    "</p>" +
-    (config.chatgpt_connected ? btn("disconnect-chatgpt", "Disconnect ChatGPT") : "") +
-    field([
-      "protection",
-      "When text is hard to remove",
-      [
-        ["all", "Replace it anyway"],
-        ["protect", "Keep the artwork"],
-      ],
-    ]) +
-    field([
-      "paint",
-      "Inpainting model",
-      [
-        ["auto", "Auto · per region"],
-        ["classical", "Classical"],
-        ["lama", "LaMa", !config.reconstruction_available],
-        ["sdxl", "SDXL · GPU", !config.sdxl_available],
-      ],
-    ]) +
-    (prefs.protection === "protect"
-      ? '<p class="hint">Keep the artwork uses classical cleanup. Your model choice applies when replacing all text.</p>'
-      : "") +
-    "</section>" +
-    '<section class="panel fields"><h2>Reading</h2>' +
-    readingFields.map(setting => field(setting)).join("") +
-    field([
-      "theme",
-      "Appearance",
-      [
-        ["system", "System"],
-        ["light", "Light"],
-        ["dark", "Dark"],
-      ],
-    ]) +
-    "</section>" +
-    '<section class="panel"><h2>Storage</h2><p>Your library is saved on this server · ' +
-    (catalog.bytes / 1048576).toFixed(1) +
-    ' MiB of page images.</p><p class="hint">Reading preferences are saved on this device.</p></section></main>'
+    header(false, "Settings") +
+    '<main class="wrap settings">' +
+    section("Translation",
+      field(["translator", "Translation model", translators], translationModel()) +
+      '<p class="hint">' + esc(privacy()) + "</p>" +
+      field([
+        "protection",
+        "When text is hard to remove",
+        [
+          ["all", "Replace it anyway"],
+          ["protect", "Keep the artwork"],
+        ],
+      ]) +
+      field([
+        "paint",
+        "Inpainting model",
+        [
+          ["auto", "Auto · per region"],
+          ["classical", "Classical"],
+          ["lama", "LaMa", !config.reconstruction_available],
+          ["sdxl", "SDXL · GPU", !config.sdxl_available],
+        ],
+      ]) +
+      (prefs.protection === "protect"
+        ? '<p class="hint">Keep the artwork uses classical cleanup. Your model choice applies when replacing all text.</p>'
+        : "") +
+      (config.chatgpt_connected ? rowAction("disconnect-chatgpt", "Disconnect ChatGPT", "ban", "danger") : "")) +
+    section("Reading",
+      readingFields.map(setting => field(setting)).join("") +
+      field([
+        "theme",
+        "Appearance",
+        [
+          ["system", "System"],
+          ["light", "Light"],
+          ["dark", "Dark"],
+        ],
+      ])) +
+    section("Server",
+      '<div class="row"><span>Address<small>' + esc(location.origin) + '</small></span></div>' +
+      rowAction("configure-server", "Change server", "server") +
+      (offline ? rowAction("work-offline", "Work offline", "download") : "")) +
+    section("Account",
+      '<div class="row"><span>Signed in as<small>' + esc(config.username) + '</small></span></div>' +
+      rowAction("owner-logout", "Sign out", "arrow-r", "danger")) +
+    section("Storage",
+      '<div class="row"><span>Page images on this server<small>' + (catalog.bytes / 1048576).toFixed(1) + ' MiB</small></span></div>' +
+      '<p class="hint">Reading preferences are saved on this device.</p>') +
+    '</main>' + navigation("settings")
   );
 }
 function offlineButtonContent(id) {
@@ -551,8 +551,8 @@ function offlineButtonContent(id) {
 function detail(b) {
   const pages = pagesOf(b);
   return (
-    header(true) +
-    '<main class="wrap detail"><img class="cover" ' + imageSource(pages[0], thumbnail(pages[0]), b.id) + ' alt="' +
+    header(true, "", offlineMode ? "" : ib("download-book", "Export ZIP", "archive") + ib("book-menu", "Manga actions", "more")) +
+    '<main class="wrap detail"><div><div class="about"><img class="cover" ' + imageSource(pages[0], thumbnail(pages[0]), b.id) + ' alt="' +
     esc(b.title) +
     ' cover"><div><h1>' +
     esc(b.title) +
@@ -561,22 +561,19 @@ function detail(b) {
     (b.chapters.length === 1 ? " chapter · " : " chapters · ") +
     pages.length +
     (pages.length === 1 ? " page" : " pages") +
-    '</p><div class="actions"><a class="btn primary" href="' +
+    '</p></div></div><a class="btn primary wide-action" href="' +
     readURL(b, lastPage(b)) +
     '">' +
     icon("play") +
     (b.position ? "Continue reading" : "Start reading") +
-    "</a>" +
-    ib("download-book", "Export ZIP", "download") +
-    ib("book-menu", "Manga actions", "more") +
-    '</div><div class="line"><h2>Chapters</h2>' +
-    btn("add-chapter", "Add chapter", "", "plus") +
-    "</div>" +
+    '</a></div><div><div class="line chapter-head"><h2>Chapters</h2>' +
+    btn("add-chapter", "Add chapter", "text", "plus") +
+    '</div><div class="chapters">' +
     b.chapters
       .map(
         (c) => {
           if (c.unavailable) return '<article class="chapter-card unavailable" aria-disabled="true"><div class="chapter"><span>' +
-            esc(c.title) + '</span><small>' + icon("ban") + ' Not downloaded</small></div></article>';
+            esc(c.title) + '</span><small>Not downloaded</small></div></article>';
           const status = offlineMode ? (c.pages.length < c.downloadTotal ? c.pages.length + " of " + c.downloadTotal + " saved" : "Available offline") : statusText(c.pages);
           return '<article class="chapter-card"><a class="chapter" href="' +
           readURL(b, c.pages.find((p) => p.id === c.position) || c.pages[0]) +
@@ -596,19 +593,19 @@ function detail(b) {
               .filter(Boolean)
               .join(" · "),
           ) +
-          "</small>" + (status ? '<small>' + esc(status) + "</small>" : "") +
+          "</small>" + (status ? '<small class="status">' + esc(status) + "</small>" : "") +
           '</a><div class="chapter-tools"><button data-action="chapter-language" data-id="' + c.id +
           '" title="Change chapter language">' + icon("lang") + sourceLanguages[c.source_language || "ja"] +
           (c.source_language === "auto" && c.detected_language ? " (" + sourceLanguages[c.detected_language] + (c.language_uncertain ? ", uncertain" : "") + ")" : "") +
           '</button>' + (offline ? '<button data-action="save-offline" data-id="' + c.id +
             '">' + offlineButtonContent(c.id) + '</button>' : "") +
           '</div><details class="chapter-pages"><summary aria-label="Browse pages in ' + esc(c.title) + '">' +
-          icon("page") + "Browse pages" + icon("chev-d") +
+          icon("chev-d") +
           '</summary><div class="pages" data-chapter="' + c.id + '"></div></details></article>';
         },
       )
       .join("") +
-    "</div></main>"
+    "</div></div></main>"
   );
 }
 root.addEventListener("toggle", (event) => {
@@ -650,17 +647,15 @@ function pageImage(p, mode) {
 function pageBanner(p) {
   const pending = ["queued", "running"].includes(p.status),
     error = p.error || (p.status === "skipped" ? "Translation skipped." : null);
+  const message = pending
+    ? p.status === "queued" ? (error || "Waiting to translate…") : "Translating this page…"
+    : /^Worker exited/.test(error) ? "This page couldn’t be translated." : error;
   return view !== "original" &&
     (pending || error) &&
     dismissed !== p.id + ":" + p.status
-      ? '<div class="banner">' +
-        esc(
-          pending
-            ? p.status === "queued"
-              ? (error || "Waiting to translate…")
-              : "Translating this page…"
-            : error,
-        ) +
+      ? '<div class="banner" role="status"><span>' +
+        esc(message) +
+        "</span>" +
         (!pending && p.status !== "waiting" ? btn("retry-page", "Try again") : "") +
         ib("dismiss", "Dismiss", "x") +
         "</div>"
@@ -710,23 +705,7 @@ function reader(b, c, p) {
     esc(b.title) +
     "</b><small>" +
     esc(c.title) + (offlineMode ? " · Offline" : "") +
-    '</small></div><span class="grow"></span><div class="seg">' +
-    ["translated", "original", "compare"]
-      .map(
-        (v) =>
-          '<button data-action="' +
-          v +
-          '" class="' +
-          (v === view ? "active" : "") +
-          '" aria-pressed="' +
-          (v === view) +
-          '">' +
-          v[0].toUpperCase() +
-          v.slice(1) +
-          "</button>",
-      )
-      .join("") +
-    '</div><span class="grow"></span>' +
+    "</small></div>" +
     (compare
       ? ib(
           "toggle-comparison",
@@ -736,7 +715,7 @@ function reader(b, c, p) {
           prefs.comparison === "side" ? "split" : "columns",
         )
       : "") +
-    ib("reader-prefs", "Reader settings", "gear") +
+    ib("reader-prefs", "Reader settings", "sliders") +
     ib("page-menu", "Page actions", "more") +
     "</header>" +
     '<button class="edge left" data-action="' +
@@ -752,7 +731,23 @@ function reader(b, c, p) {
     ' page">' +
     icon("chev-r") +
     "</button>" +
-    "<footer>" +
+    '<footer><div class="seg">' +
+    ["translated", "original", "compare"]
+      .map(
+        (v) =>
+          '<button data-action="' +
+          v +
+          '" class="' +
+          (v === view ? "active" : "") +
+          '" aria-pressed="' +
+          (v === view) +
+          '">' +
+          v[0].toUpperCase() +
+          v.slice(1) +
+          "</button>",
+      )
+      .join("") +
+    '</div><div class="scrub">' +
     ib(
       rtl ? "next-ch" : "prev-ch",
       rtl ? "Next chapter" : "Previous chapter",
@@ -774,7 +769,7 @@ function reader(b, c, p) {
       rtl ? "Previous chapter" : "Next chapter",
       "skip-r",
     ) +
-    "</footer></main>"
+    "</div></footer></main>"
   );
 }
 function setWipe(value) {
@@ -1105,52 +1100,22 @@ function addFiles(files) {
 }
 function drawAdd() {
   const selected = draft.files.length;
-  const destination = catalog.books.find(b => b.id === draft.book)?.title || draft.title;
-  const editing = sheet.open && $("#import .import-summary") && $("#import details")?.open;
+  const move = (i, delta, label, symbol, cls, disabled) => '<button type="button" class="icon-btn ' + cls + '" aria-label="' + label +
+    '" data-item="' + i + '" data-move="' + delta + '"' + (disabled ? " disabled" : "") + '>' + icon(symbol) + '</button>';
   modal(
     draft.book ? "Add chapter" : "Add manga",
-    '<form id="import" class="fields">' +
-      (selected ? '<div class="import-summary"><b>' + esc(draft.files[0].file.name) + '</b>' +
-        (selected > 1 ? ' + ' + (selected - 1) + ' more' : '') + '<p>' + esc(destination) +
-        ' · ' + esc(draft.chapter) + '</p></div>' : '') +
-      '<details' + (!selected || editing ? ' open' : '') + '><summary>' +
-      (selected ? 'Edit details' : 'Choose files and destination') + '</summary><div class="fields"><div class="drop">' +
-      icon("upload") +
-      "<b>Import manga pages</b><small>PNG, JPEG, WebP, PDF, CBZ or ZIP · Up to 4 GiB per import</small>" +
-      btn("choose", "Choose pages") +
+    '<form id="import" class="fields"><div class="picker' + (selected ? " compact" : "") + '">' +
+      (selected ? "" : '<span class="empty-mark">' + icon("upload") + '</span><b>Import manga pages</b><small>PNG, JPEG, WebP, PDF, CBZ or ZIP · Up to 4 GiB per import</small>') +
+      btn("choose", selected ? "Choose more pages" : "Choose pages", selected ? "" : "primary", "plus") +
       '<input id="files" type="file" accept="image/png,image/jpeg,image/webp,application/pdf,application/zip,application/x-zip-compressed,application/vnd.comicbook+zip,application/x-cbz,.cbz,.zip" multiple hidden></div>' +
-      (draft.files.length
-        ? "<div><small>" +
-          draft.files.length +
-          (draft.files.length === 1 ? " file" : " files") + ' · Reading order</small><div class="tray">' +
-          draft.files
-            .map(
-              (f, i) =>
-                '<div class="thumb" draggable="true" data-index="' +
-                i +
-                '">' +
-                (/\.(pdf|cbz|zip)$/i.test(f.file.name) ? '<span class="pdf-thumb">' + esc(f.file.name.split(".").pop().toUpperCase()) + '</span>' : '<img loading="lazy" src="' + esc(f.url) + '" alt="">') +
-                '<small>' +
-                esc(f.file.name) +
-                "</small><div>" +
-                ["←", "→", "×"]
-                  .map(
-                    (l, x) =>
-                      '<button type="button" aria-label="' +
-                      ["Move earlier", "Move later", "Remove page"][x] +
-                      '" data-item="' +
-                      i +
-                      '" data-move="' +
-                      [-1, 1, 0][x] +
-                      (x === 0 && i === 0 || x === 1 && i === selected - 1 ? '" disabled>' : '">') +
-                      l +
-                      "</button>",
-                  )
-                  .join("") +
-                "</div></div>",
-            )
-            .join("") +
-          "</div></div>"
+      (selected
+        ? '<div><p class="meta file-count">' + selected + (selected === 1 ? " file" : " files") + ' · Reading order</p><ol class="files">' +
+          draft.files.map((f, i) => '<li class="file" draggable="true" data-index="' + i + '"><b>' + (i + 1) + '</b>' +
+            (/\.(pdf|cbz|zip)$/i.test(f.file.name) ? '<span class="pdf-thumb">' + esc(f.file.name.split(".").pop().toUpperCase()) + '</span>' : '<img loading="lazy" src="' + esc(f.url) + '" alt="">') +
+            '<span>' + esc(f.file.name) + '</span><div class="tools-row">' +
+            (selected > 1 ? move(i, -1, "Move earlier", "chev-d", "up", i === 0) + move(i, 1, "Move later", "chev-d", "down", i === selected - 1) : "") +
+            move(i, 0, "Remove page", "x", "", false) + '</div></li>').join("") +
+          '</ol></div>'
         : "") +
       '<label class="field">Add to<select id="target"><option value="">New manga</option>' +
       catalog.books
@@ -1174,15 +1139,15 @@ function drawAdd() {
       '<label class="field">Chapter<input id="chapter" maxlength="200" required value="' +
       esc(draft.chapter) +
       '"></label>' +
-      '</div></details>' + languageSelect(draft.sourceLanguage) + '<p class="hint">' +
+      languageSelect(draft.sourceLanguage) + '<p class="hint">' +
       esc(privacy()) +
-      '</p><div class="error" role="alert" id="import-error">' + esc(draft.fileError) + '</div><button class="primary" ' +
+      '</p><div class="submit-bar"><div class="error" role="alert" id="import-error">' + esc(draft.fileError) + '</div><button class="primary" ' +
       (!draft.files.length || !config.render_enabled ? "disabled" : "") +
       (translationModel() === "local" ? ">Add &amp; translate</button>" : ">Add &amp; translate with ChatGPT</button>") +
       (!config.render_enabled
         ? '<p class="error">Rendering is unavailable. Start the backend with a font manifest.</p>'
         : "") +
-      "</form>",
+      "</div></form>",
   );
 }
 function reorder(i, j) {
@@ -1229,6 +1194,41 @@ async function translationInfo(book) {
   }
 }
 
+// Android draws the status and navigation bars outside the page, so tell it which colors sit beside them.
+let immersive = false, appliedBars = "", barsFrame = 0;
+const fullscreenLabel = () => !nativeConnection ? "Toggle full screen" : immersive ? "Exit full screen" : "Full screen";
+function mix(color, over, amount) {
+  const channel = (hex, i) => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
+  return "#" + [0, 1, 2].map(i => Math.round(channel(color, i) * (1 - amount) + channel(over, i) * amount)
+    .toString(16).padStart(2, "0")).join("");
+}
+function syncBars() {
+  if (!nativeConnection) return;
+  const style = getComputedStyle(document.documentElement);
+  const color = name => {
+    const value = style.getPropertyValue(name).trim();
+    return value.length === 4 ? "#" + [...value.slice(1)].map(c => c + c).join("") : value;
+  };
+  const downloads = offline?.isOpen();
+  const reading = !downloads && Boolean(root.querySelector(".reader"));
+  if (!root.querySelector(".reader")) immersive = false;
+  let top = reading ? "#0d100f" : color("--bg");
+  // In landscape the navigation is a side rail, so nothing sits above the bottom system bar.
+  const rail = matchMedia("(max-height: 500px) and (min-width: 600px)").matches;
+  let bottom = reading ? "#0d100f" : !rail && (downloads || root.querySelector(".nav")) ? color("--nav") : top;
+  if (sheet.open) {
+    top = mix(top, "#04100d", 0.6);
+    bottom = color("--panel");
+  }
+  const next = JSON.stringify({top, bottom, immersive: immersive && reading});
+  if (next === appliedBars) return;
+  appliedBars = next;
+  Promise.resolve(nativeConnection.appearance(JSON.parse(next))).catch(() => {});
+}
+function scheduleBars() {
+  cancelAnimationFrame(barsFrame);
+  barsFrame = requestAnimationFrame(syncBars);
+}
 function menu(kind) {
   const { book, page } = current();
   if (kind === "reader-prefs")
@@ -1250,12 +1250,12 @@ function menu(kind) {
     return modal(
       book.title,
       '<div class="menu-list">' +
-        btn("rename", "Rename manga") +
-        btn("book-language", "Manga language") +
-        btn("translation-info", "Translation info") +
-        btn("add-chapter", "Add chapter") +
-        btn("retry-book", "Translate again") +
-        btn("delete", "Delete from library", "danger") +
+        btn("rename", "Rename manga", "", "draw") +
+        btn("book-language", "Manga language", "", "lang") +
+        btn("translation-info", "Translation info", "", "info") +
+        btn("add-chapter", "Add chapter", "", "plus") +
+        btn("retry-book", "Translate again", "", "retry") +
+        btn("delete", "Delete from library", "danger", "trash") +
         "</div>",
     );
   if (kind === "download-book") {
@@ -1272,7 +1272,7 @@ function menu(kind) {
               "/" +
               v +
               '.zip" download="' + esc(book.title + "-" + v + ".zip") + '">' +
-              esc(
+              icon("archive") + esc(
                 {
                   translated: "Translated pages (" + ready + " of " + pages.length + ")",
                   original: "Original pages",
@@ -1296,18 +1296,18 @@ function menu(kind) {
     return modal(
       "Delete " + book.title + "?",
       '<p>This removes its chapters, page images and reading position from your library.</p><div class="actions">' +
-        btn("close", "Cancel") +
+        btn("close", "Cancel", "text") +
         btn("delete-confirm", "Delete manga", "danger") +
         "</div>",
     );
   if (kind === "page-menu" && offlineMode) return modal("Page actions",
-    '<div class="menu-list">' + btn("chapters", "Back to chapters") + btn("fullscreen", "Fullscreen") + '</div>');
+    '<div class="menu-list">' + btn("chapters", "Back to chapters", "", "book") + btn("fullscreen", fullscreenLabel(), "", "expand") + '</div>');
   if (kind === "page-menu") {
     const {chapter} = current();
     const index = chapter.pages.indexOf(page);
     const shown = prefs.layout === "spread" && view !== "compare" ? chapter.pages.slice(index, index + 2) : [page];
     const transcripts = shown.filter(p => p.has_text).map(p =>
-      '<button type="button" data-action="transcript" data-id="' + esc(p.id) + '">Read English' +
+      '<button type="button" data-action="transcript" data-id="' + esc(p.id) + '">' + icon("text") + 'Read English' +
       (shown.length > 1 ? ' · Page ' + (chapter.pages.indexOf(p) + 1) : '') + '</button>').join("");
     return modal(
       "Page actions",
@@ -1315,15 +1315,15 @@ function menu(kind) {
         url(page, "original") +
         '" download="' +
         esc(page.name) +
-        '">Download original</a>' +
+        '">' + icon("image") + 'Download original</a>' +
         (page.ready
           ? '<a class="btn" href="' +
             best(page) +
-            '" download="translated.png">Download translation</a>'
+            '" download="translated.png">' + icon("download") + 'Download translation</a>'
           : "") +
         transcripts +
-        (["queued", "running", "waiting"].includes(page.status) ? btn("skip-page", "Skip translation") : btn("retry-page", "Translate again")) +
-        btn("fullscreen", "Toggle full screen") +
+        (["queued", "running", "waiting"].includes(page.status) ? btn("skip-page", "Skip translation", "", "ban") : btn("retry-page", "Translate again", "", "retry")) +
+        btn("fullscreen", fullscreenLabel(), "", "expand") +
         "</div>",
     );
   }
@@ -1362,7 +1362,7 @@ async function act(action, pageId) {
     const detected = sourceLanguages[book.detected_language];
     const autoLabel = !chapter && detected
       ? "Auto · " + detected + (book.language_uncertain ? " (uncertain)" : "") : undefined;
-    modal(chapter ? chapter.title : "Manga language", '<form id="language-form"' +
+    modal(chapter ? chapter.title : "Manga language", '<form id="language-form" class="fields"' +
       (chapter ? ' data-chapter="' + chapter.id + '"' : "") + '>' +
       languageSelect((chapter || book).source_language, autoLabel) +
       (chapter ? '<p>Re-translate this chapter using its saved translation settings.</p>' :
@@ -1483,6 +1483,10 @@ async function act(action, pageId) {
   }
   if (action === "fullscreen") {
     closeSheet();
+    if (nativeConnection) {
+      immersive = !immersive;
+      return syncBars();
+    }
     if (document.fullscreenElement) await document.exitFullscreen();
     else await document.documentElement.requestFullscreen();
   }
@@ -1548,14 +1552,7 @@ document.addEventListener("input", (e) => {
   }
   if (e.target.id === "wipe") setWipe(e.target.value);
   if (draft && e.target.id === "source-language") draft.sourceLanguage = e.target.value;
-  if (draft && ["title", "chapter"].includes(e.target.id)) {
-    draft[e.target.id] = e.target.value;
-    const summary = $(".import-summary p");
-    if (summary) {
-      const book = catalog.books.find(b => b.id === draft.book);
-      summary.textContent = (book?.title || draft.title) + " · " + draft.chapter;
-    }
-  }
+  if (draft && ["title", "chapter"].includes(e.target.id)) draft[e.target.id] = e.target.value;
 });
 function showChatGPTConsent(model) {
   const phonePlugin = window.Capacitor?.isPluginAvailable?.("PhoneSignIn");
@@ -1810,10 +1807,6 @@ $("#import-stop").onclick = () => {
 $("#import-retry").onclick = () => runImport(pendingImport, true);
 $("#import-dismiss").onclick = () => clearImport(true);
 
-document.addEventListener("invalid", e => {
-  const details = e.target.closest("#import details");
-  if (details) details.open = true;
-}, true);
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   if (e.target.id === "account-form") return;
@@ -2007,6 +2000,7 @@ function bindDownloads(user) {
   offlineUser = user;
   offline = user ? offlineModule.downloads(user, {
     escape: esc, notify: toast,
+    icon, navigation: () => navigation("downloads"),
     openSaved: id => enterOffline(id),
     progressChanged(id, availabilityChanged) {
       if (availabilityChanged && prefs.offlineOnly && $("#shelf") && !shelfFrame) {
@@ -2338,6 +2332,12 @@ async function init() {
     $("#choose-server").onclick = () => showServerForm();
 
   }
+}
+if (nativeConnection) {
+  new MutationObserver(scheduleBars).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["open"]});
+  new MutationObserver(scheduleBars).observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scheduleBars);
+  addEventListener("resize", scheduleBars);
 }
 if (location.hash.startsWith("#setup=")) {
   const token = location.hash.slice(7);

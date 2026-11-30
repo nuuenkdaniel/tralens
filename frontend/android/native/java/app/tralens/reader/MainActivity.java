@@ -5,17 +5,27 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import com.getcapacitor.CapConfig;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.view.View;
+import android.view.Window;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.graphics.ColorUtils;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -26,6 +36,7 @@ import com.getcapacitor.BridgeWebViewClient;
 public class MainActivity extends BridgeActivity {
     private String scheme, host;
     private int port;
+    private final SystemBarBackground bars = new SystemBarBackground();
 
     private boolean isReaderOrigin(Uri uri) {
         return scheme.equals(uri.getScheme()) && host.equals(uri.getHost())
@@ -69,11 +80,17 @@ public class MainActivity extends BridgeActivity {
             Insets safe = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars()
                 | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            measureNavigationBar();
             return windowInsets.inset(safe.left, safe.top, safe.right, safe.bottom);
         });
-        boolean lightSystem = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-            != Configuration.UI_MODE_NIGHT_YES;
-        WindowCompat.getInsetsController(getWindow(), content).setAppearanceLightStatusBars(lightSystem);
+        // Match the system theme until the page reports its own colors.
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+        int initial = Color.parseColor(night ? "#0f1413" : "#f5f7f6");
+        // The window, not the content view: after a server change the recreated activity is
+        // laid out inside the system bars, so only the window background shows behind them.
+        getWindow().setBackgroundDrawable(bars);
+        appearance(initial, initial, false);
         ViewCompat.requestApplyInsets(content);
         // Capacitor serves the bundled reader. Let WebView send API requests,
         // including multipart bodies, to the selected same-origin backend.
@@ -109,6 +126,48 @@ public class MainActivity extends BridgeActivity {
                 return super.shouldInterceptRequest(view, request);
             }
         });
+    }
+
+    /** Colors the areas behind the status and navigation bars, and optionally hides the bars. */
+    void appearance(int top, int bottom, boolean immersive) {
+        bars.colors(top, bottom);
+        measureNavigationBar();
+        Window window = getWindow();
+        window.setStatusBarColor(top);
+        window.setNavigationBarColor(bottom);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.setNavigationBarContrastEnforced(false);
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+        controller.setAppearanceLightStatusBars(ColorUtils.calculateLuminance(top) > 0.5);
+        controller.setAppearanceLightNavigationBars(ColorUtils.calculateLuminance(bottom) > 0.5);
+        controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars());
+        else controller.show(WindowInsetsCompat.Type.systemBars());
+    }
+
+    private void measureNavigationBar() {
+        WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+        if (insets != null) bars.bottomHeight(insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom);
+    }
+
+    /** The status bar color fills the window; the navigation bar color covers the bottom inset. */
+    private static final class SystemBarBackground extends Drawable {
+        private final Paint paint = new Paint();
+        private int top, bottom, bottomHeight;
+
+        void colors(int top, int bottom) { this.top = top; this.bottom = bottom; invalidateSelf(); }
+        void bottomHeight(int height) { bottomHeight = height; invalidateSelf(); }
+
+        @Override public void draw(Canvas canvas) {
+            Rect area = getBounds();
+            paint.setColor(top);
+            canvas.drawRect(area, paint);
+            paint.setColor(bottom);
+            canvas.drawRect(area.left, area.bottom - bottomHeight, area.right, area.bottom, paint);
+        }
+
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); }
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
     }
 
     @Override

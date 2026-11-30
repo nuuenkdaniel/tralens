@@ -3,6 +3,7 @@ package app.tralens.reader;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.os.Build;
 import android.security.NetworkSecurityPolicy;
 import android.util.Patterns;
@@ -26,6 +27,19 @@ public class ReaderConnection extends Plugin {
         } catch (RuntimeException error) {
             call.reject("Could not start download.");
         }
+    }
+
+    @PluginMethod
+    public void appearance(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            try {
+                ((MainActivity) getActivity()).appearance(Color.parseColor(call.getString("top", "")),
+                    Color.parseColor(call.getString("bottom", "")), Boolean.TRUE.equals(call.getBoolean("immersive", false)));
+                call.resolve();
+            } catch (RuntimeException error) {
+                call.reject("Could not update the app appearance.");
+            }
+        });
     }
 
     @PluginMethod
