@@ -139,7 +139,7 @@ export function displaySavedImages(root, source) {
 }
 
 // Download management is separate from the shared library and page reader.
-export function downloads(username, {escape, notify, unauthorized, progressChanged, openSaved}) {
+export function downloads(username, {escape, notify, unauthorized, progressChanged, openSaved, icon = () => "", navigation = () => ""}) {
   const store = new OfflineLibrary(username);
   const native = window.Capacitor?.isPluginAvailable?.("ReaderDownloads") ? window.Capacitor.Plugins.ReaderDownloads : null;
   const scope = {user: username, origin: location.origin};
@@ -260,7 +260,21 @@ export function downloads(username, {escape, notify, unauthorized, progressChang
     const blob = await store.image(row, index);
     return blob ? URL.createObjectURL(blob) : null;
   }
-  const button = (action, label) => '<button class="btn" data-local="' + action + '">' + label + '</button>';
+  const button = (action, label, cls = "") => '<button type="button" class="' + cls + '" data-local="' + action + '">' + label + '</button>';
+  function entry(r) {
+    const running = r.id === saving || r.state === "queued";
+    const complete = r.saved >= r.urls.length;
+    return '<section class="panel" data-chapter-id="' + escape(r.id) + '"><b>' + escape(r.title) + '</b>' +
+      '<small role="status">' + r.saved + ' of ' + r.urls.length + ' pages saved</small>' +
+      (complete ? "" : '<progress aria-label="Pages saved" value="' + r.saved + '" max="' + r.urls.length + '"></progress>') +
+      (r.originals ? '<small>' + r.originals + ' ' + (r.originals === 1 ? 'page uses' : 'pages use') + ' original artwork in this download.</small>' : '') +
+      (r.error ? '<p class="error">' + escape(r.error) + '</p>' : '') +
+      '<div class="actions"><button type="button" data-local="read"' + (r.saved ? '' : ' hidden') + '>' + icon("book") + 'Read offline</button>' +
+      (running ? button("pause", "Pause", "text") :
+        (complete ? "" : button("resume", "Resume download", "text")) +
+        '<button type="button" class="icon-btn" data-local="remove" aria-label="Remove download" title="Remove download">' + icon("trash") + '</button>') +
+      '</div></section>';
+  }
   function errorMessage(err) {
     return err.name === "QuotaExceededError" ? "Device storage is full. Remove a download and resume." : err.message;
   }
@@ -277,19 +291,22 @@ export function downloads(username, {escape, notify, unauthorized, progressChang
     if (version !== serial || disposed) return;
     previousRows = JSON.stringify(rows);
     if (!dialog.open) dialog.showModal();
-    dialog.innerHTML = '<header class="line"><h1>Downloads</h1>' + button("close", "Close") + '</header>' +
+    const books = new Map();
+    const natural = new Intl.Collator(undefined, {numeric: true});
+    for (const row of [...rows].sort((a, b) => natural.compare(a.book, b.book) || natural.compare(a.title, b.title))) {
+      if (!books.has(row.book)) books.set(row.book, []);
+      books.get(row.book).push(row);
+    }
+    const top = dialog.scrollTop;
+    dialog.innerHTML = '<header class="hdr"><button type="button" class="icon-btn" data-local="close" aria-label="Close" title="Close">' +
+      icon("chev-l") + '</button><h1>Downloads</h1></header><div class="wrap">' +
       (feedback ? '<p role="alert" class="error">' + escape(feedback) + '</p>' : "") +
-      (rows.length ? rows.map(r => {
-        const running = r.id === saving || r.state === "queued";
-        return '<section class="panel" data-chapter-id="' + escape(r.id) + '"><h2>' + escape(r.book) + '</h2><p>' +
-          escape(r.title) + '</p>' + (r.originals ? '<p class="meta">' + r.originals + ' ' +
-            (r.originals === 1 ? 'page uses' : 'pages use') + ' original artwork in this download.</p>' : '') +
-          (r.error ? '<p class="error">' + escape(r.error) + '</p>' : '') +
-          '<p class="meta" role="status">' + r.saved + ' of ' + r.urls.length + ' pages saved</p><div class="actions">' +
-          ('<button class="btn primary" data-local="read"' + (r.saved ? '' : ' hidden') + '>Read offline</button>') + (running ? button("pause", "Pause") :
-            (r.saved < r.urls.length ? button("resume", "Resume download") : "") + button("remove", "Remove download")) +
-          '</div></section>';
-      }).join("") : '<p>No chapters saved. Open a chapter in your library and choose Save offline.</p>');
+      (rows.length ? [...books].map(([book, chapters]) => '<h2 class="section-title">' + escape(book) + '</h2>' +
+        chapters.map(entry).join("")).join("")
+        : '<div class="blank"><span class="empty-mark">' + icon("download") + '</span><h2>Nothing saved yet</h2>' +
+          '<p>No chapters saved. Open a chapter in your library and choose Save offline.</p></div>') +
+      '</div>' + navigation();
+    dialog.scrollTop = top;
     schedule(rows);
   }
   function schedule(rows) {
@@ -374,6 +391,8 @@ export function downloads(username, {escape, notify, unauthorized, progressChang
   dialog.oncancel = e => { e.preventDefault(); back(); };
   dialog.onclose = () => { if (location.hash === "#downloads") history.replaceState(null, "", "#library"); clearTimeout(timer); ++serial; sync().catch(err => notify(errorMessage(err))); };
   dialog.onclick = async e => {
+    // The bottom navigation leaves this screen; its links then change the page as usual.
+    if (e.target.closest(".nav a")) { dialog.close(); return; }
     const cmd = e.target.closest("[data-local]")?.dataset.local;
     if (!cmd) return;
     const id = e.target.closest("[data-chapter-id]")?.dataset.chapterId;
