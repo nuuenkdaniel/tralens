@@ -616,6 +616,12 @@ class Library:
                 settings["source_language"] = self.resolve_language(row["chapter"])
                 job = self.app.start(source, settings)
             except RequestError as exc:
+                if exc.status == 507:
+                    with self.db() as db:
+                        db.execute("UPDATE pages SET status='queued',error=? WHERE id=? AND status='running'",
+                                   (str(exc), row["id"]))
+                    self.stopped.wait(60)
+                    continue
                 if exc.status == 409 and "already running" in str(exc):
                     with self.db() as db:
                         db.execute(
@@ -630,7 +636,7 @@ class Library:
                 continue
             with self.db() as db:
                 db.execute(
-                    "UPDATE pages SET job=? WHERE id=? AND status='running'",
+                    "UPDATE pages SET job=?,error=NULL WHERE id=? AND status='running'",
                     (job, row["id"]),
                 )
             try:

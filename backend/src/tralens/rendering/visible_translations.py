@@ -408,7 +408,7 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
     blocked = other | protected
     if (own & other).any():
         blocked = overlap_owners(bounds,members,nearby,own,blocked,protected)
-    label = row['binding']['text']
+    label = row.get('font_selection', {}).get('display_text', row['binding']['text'])
     if removed:
         clean = np.asarray(native_clean.crop(window))
         erase = np.zeros_like(own)
@@ -523,7 +523,8 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
             work += extra
         try:
             if font_resolver is not None:font_data,coverage=font_resolver(row)
-            n.validate_text(row['binding']['text'],coverage)
+            label = row.get('font_selection', {}).get('display_text', row['binding']['text'])
+            n.validate_text(label,coverage)
             ox,oy = 0,0
             if replace_all:
                 members = {key(k) for k in row['binding']['member_ids']}
@@ -543,7 +544,7 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
                 x,y,w,h = cv2.boundingRect(own.astype(np.uint8))
                 n.require(w > 0 and h > 0,'missing visible translation source geometry')
                 blocked = p.dilate(counts > own_count,2) | reserved
-                args = (rgb,(x,y,x+w,y+h),own,blocked,row['binding']['text'],font_data,coverage,style)
+                args = (rgb,(x,y,x+w,y+h),own,blocked,label,font_data,coverage,style)
                 kind,patch,lettering,xy,proof,routes = place(*args,protect_artwork=protect_artwork)
             px,py = xy;ph,pw = patch.height,patch.width
             if row.get('source_rotation') and kind == 'patch':

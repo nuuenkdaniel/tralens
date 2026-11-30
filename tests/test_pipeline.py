@@ -49,6 +49,27 @@ class PipelineTests(unittest.TestCase):
         with patch('socket.socket', side_effect=AssertionError('no live network')):
             return main.run_pipeline(self.fixture.image, self.root/name, **kwargs)
 
+    def test_reader_output_keeps_final_images_and_omits_inspection_files(self):
+        kwargs = dict(visibility_policy='always-show', removal_policy='aggressive', enforce_min_size=True)
+        from tralens.rendering import document
+        article = Image.new('RGB', (75, 120), 'white')
+        with patch.object(document, 'reader_document', return_value=(article, [])):
+            full = self.run_pipeline('full', **kwargs)
+            compact = self.run_pipeline('compact', render_diagnostics=False, **kwargs)
+        self.assertIsNone(compact['error'], compact)
+        self.assertIn('review', full['rendering'])
+        self.assertNotIn('review', compact['rendering'])
+        full_dir = self.root/'full/rendering'
+        compact_dir = self.root/'compact/rendering'
+        kept = {'reading.png', 'composite.png', 'transcript.json', 'manifest.json'}
+        self.assertEqual({f.name for f in compact_dir.iterdir()}, kept)
+        for name in ('reading.png', 'composite.png'):
+            self.assertEqual((compact_dir/name).read_bytes(), (full_dir/name).read_bytes())
+        def lettering(directory):
+            return [(u['image_display'], u['binding']['text'])
+                    for u in json.loads((directory/'transcript.json').read_bytes())]
+        self.assertEqual(lettering(compact_dir), lettering(full_dir))
+
     def test_full_synthetic_pipeline_uses_bound_preview_and_preserves_pixels(self):
         source = self.fixture.image.read_bytes()
         render = automatic.run_automatic
@@ -230,7 +251,8 @@ class PipelineTests(unittest.TestCase):
 
     def test_partial_translation_failure_still_renders_valid_strict_results(self):
         self.provider.side_effect = [self.provider.return_value, GenerationError('synthetic failure', None)]
-        report = self.run_pipeline()
+        report = self.run_pipeline(render_diagnostics=False)
+        self.assertTrue((self.root/'job'/report['rendering']['review']).is_file())
         self.assertEqual(report['status'], 'partial')
         self.assertEqual(report['preview']['status'], 'complete_with_failures')
         self.assertEqual(report['coverage']['rendered'], 1)

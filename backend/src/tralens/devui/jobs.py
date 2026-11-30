@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -11,14 +12,18 @@ import uuid
 
 
 def tree_bytes(root):
-    total=0
-    for directory,dirs,files in os.walk(root,followlinks=False):
-        dirs[:]=[d for d in dirs if not (Path(directory)/d).is_symlink()]
-        for name in files:
-            path=Path(directory)/name
-            try:
-                if not path.is_symlink():total+=path.stat().st_size
-            except FileNotFoundError:pass  # Atomic checkpoint replacement.
+    total = 0
+    try:
+        for _, _, files, dir_fd in os.fwalk(root, follow_symlinks=False):
+            for name in files:
+                try:
+                    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # A checkpoint can be atomically replaced during the scan.
+                if not stat.S_ISLNK(info.st_mode):
+                    total += info.st_size
+    except FileNotFoundError:
+        pass  # The job directory may have been removed before the scan began.
     return total
 
 

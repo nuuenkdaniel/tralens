@@ -97,6 +97,23 @@ class ReaderLibraryTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(self.library.catalog())
 
+    def test_storage_backpressure_keeps_queue_and_order_across_restart(self):
+        with patch.object(self.app, 'start', side_effect=RequestError("Waiting for storage", 507)) as start:
+            self.library.add(self.meta, [self.file, self.file])
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with self.library.db() as db:
+                    rows = db.execute("SELECT status,error FROM pages ORDER BY rowid").fetchall()
+                if rows[0]["error"]:
+                    break
+                time.sleep(.02)
+            self.assertEqual([tuple(row) for row in rows], [('queued', 'Waiting for storage'), ('queued', None)])
+            start.assert_called_once()
+            self.library.close()
+        self.library = Library(self.app)
+        self.finished()
+        self.assertEqual(len(self.calls), 2)
+
     def test_translation_storage_limit_preserves_previous_page_and_releases_transaction(self):
         self.library.add(self.meta, [self.file])
         page = self.finished()["chapters"][0]["pages"][0]["id"]

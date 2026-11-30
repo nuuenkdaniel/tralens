@@ -56,6 +56,7 @@ class Config:
     sdxl_config: Path | None = None
     reader_mode: bool = False
     frontier_provider: str = "chatgpt"
+    render_diagnostics: bool = False
 
 
 def options(value, *, render_enabled):
@@ -198,6 +199,7 @@ def execute_job(config, job):
             source_localization=settings.get('source_localization', False),
             visibility_policy=settings.get('visibility_policy', 'replacement-only'),
             removal_policy=settings.get('removal_policy','legacy'),
+            render_diagnostics=not config.reader_mode or config.render_diagnostics,
             reconstruction_policy=reconstruction,
             reconstruction_config=model_configs if reconstruction == 'auto' else model_configs.get(reconstruction),
             text_mask_model=config.text_mask_model,
@@ -331,7 +333,9 @@ class App:
             if self.recovery_blocked:
                 raise RequestError('Unresolved worker ownership prevents another isolated job; inspect worker recovery records.',409)
             if tree_bytes(self.root)>=self.config.root_storage_bytes-self.config.job_storage_bytes:
-                raise RequestError('Retained job storage is full. Archive old evidence before starting another run.',409)
+                raise RequestError('Translation is waiting for storage. Increase TRALENS_STORAGE_GIB or archive old job evidence.', 507)
+            from .import_pages import require_space
+            require_space(self.root, self.config.job_storage_bytes)
         if settings['reconstruction_policy']=='sdxl':
             from ..rendering.reconstruction import configuration
             if self.config.sdxl_config is None:
