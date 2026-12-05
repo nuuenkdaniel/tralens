@@ -35,6 +35,8 @@ def main(argv=None, *, reader=False):
     parser.add_argument('--host', default='127.0.0.1',
                         help='IPv4 bind address; use 0.0.0.0 only on trusted networks (no user authentication)')
     parser.add_argument('--port', type=int, default=os.environ.get('TRALENS_PORT', '7871') if reader else 7860)
+    parser.add_argument('--ocr-cpu-threads', type=int, default=os.environ.get('TRALENS_OCR_CPU_THREADS', '1'),
+                        help='CPU threads used by Paddle for main page OCR')
     parser.add_argument('--render-diagnostics', action='store_true',
                         default=os.environ.get('TRALENS_RENDER_DIAGNOSTICS') == '1',
                         help='save full diagnostic images for successful reader jobs')
@@ -66,6 +68,8 @@ def main(argv=None, *, reader=False):
                             default=os.environ.get('TRALENS_FRONTIER_PROVIDER', 'chatgpt'))
         parser.add_argument('--check-assets', action='store_true', help='Validate model exports and the selected font before serving')
     args = parser.parse_args(argv)
+    if args.ocr_cpu_threads < 1:
+        parser.error('--ocr-cpu-threads must be positive')
     if args.storage_gib <= 2:
         parser.error('--storage-gib must exceed the 2 GiB job reserve')
     reader_options = {}
@@ -122,7 +126,7 @@ def main(argv=None, *, reader=False):
     if reader:
         from tralens.devui.reader_server import create_reader_server as create_server
     app = App(Config(root=args.output_root, root_storage_bytes=args.storage_gib * 1024**3, render_diagnostics=args.render_diagnostics, model_root=args.model_root.expanduser().absolute(),
-        device=args.device, fonts=args.fonts.expanduser().absolute() if args.fonts else None,
+        device=args.device, ocr_cpu_threads=args.ocr_cpu_threads, fonts=args.fonts.expanduser().absolute() if args.fonts else None,
         font_id=args.font_id, model=args.model, profile=args.profile, endpoint=endpoint,
         manga_reread_model=args.manga_reread_model.expanduser().absolute() if args.manga_reread_model else None,
         reread_model=args.reread_model,reconstruction_config=args.reconstruction_config,

@@ -462,17 +462,19 @@ class ViewerTests(unittest.TestCase):
     def test_reader_uses_crop_recognition_without_collecting_unused_views(self):
         import main
         from dataclasses import replace
-        config = replace(self.config, reader_mode=True, fonts=self.root/'fonts.json',
+        config = replace(self.config, reader_mode=True, ocr_cpu_threads=4, fonts=self.root/'fonts.json',
                          crop_reader_model=self.root/'hayai')
         image = self.root/'reader.png'
         from PIL import Image
         Image.new('RGB',(1200,1600),'white').save(image)
         settings = s.options({'translation_policy':'coverage-first'},render_enabled=True)
         with patch.object(main,'run_pipeline') as pipeline:
-            s.execute_job(config,dict(image=image,directory=self.root/'reader',options=settings))
+            s.execute_job(config,dict(image=image,directory=self.root/'reader',options=settings),local_keep_alive=180)
         self.assertEqual(pipeline.call_args.kwargs['crop_reader_model'], config.crop_reader_model)
         self.assertFalse(pipeline.call_args.kwargs['reader_presentations'])
         self.assertEqual(pipeline.call_args.kwargs['timeout'],300)
+        self.assertEqual(pipeline.call_args.kwargs['keep_alive'],180)
+        self.assertEqual(pipeline.call_args.kwargs['ocr_cpu_threads'],4)
         self.assertTrue(pipeline.call_args.kwargs['enforce_min_size'])
         self.assertEqual(pipeline.call_args.kwargs['min_size'],31)
 

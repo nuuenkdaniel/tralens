@@ -3,12 +3,18 @@ import math
 import struct
 import unicodedata
 
+import numpy as np
+
 from . import natural as n
 
 
 def checksum(data):
-    padded=data+b'\0'*((-len(data))%4)
-    return sum(v[0] for v in struct.iter_unpack('>I',padded)) & 0xffffffff
+    """Sum big-endian sfnt words modulo 2**32, padding the final word with zeros."""
+    whole = len(data) // 4
+    words = np.frombuffer(data, dtype='>u4', count=whole)
+    total = int(words.sum(dtype=np.uint32))
+    tail = data[4 * whole:]
+    return (total + int.from_bytes(tail.ljust(4, b'\0'), 'big')) & 0xffffffff
 
 
 def standalone(data, face_index=None):

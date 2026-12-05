@@ -38,5 +38,8 @@ def main(request):
         if config.get(key) is not None:config[key]=Path(config[key])
     job=doc['job']
     for key in ('directory','image'):job[key]=Path(job[key])
-    result=execute_job(Config(**config),job)
+    # A dense page can spend over a minute in OCR before the next model request.
+    # Allow a longer idle window when OCR and artwork repair both run on CPU.
+    local_keep_alive = 180 if config.get('device') == 'cpu' and not gpu_enabled else 60
+    result=execute_job(Config(**config),job,local_keep_alive=local_keep_alive)
     _atomic_json(job['directory']/'worker-result.json',result)
