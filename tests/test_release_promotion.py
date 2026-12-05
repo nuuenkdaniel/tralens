@@ -14,8 +14,8 @@ FAKE_SKOPEO = """#!/bin/sh
 set -eu
 case "$1 $2" in
     'inspect --config')
-        printf '{"os":"linux","architecture":"amd64","config":{"Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"%s/%s"}}}\n' \
-            "$CANDIDATE_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
+        printf '{"os":"linux","architecture":"amd64","config":{"Labels":{"io.tralens.variant":"%s","org.opencontainers.image.revision":"%s","org.opencontainers.image.source":"%s/%s"}}}\n' \
+            "${CANDIDATE_VARIANT:-cpu}" "$CANDIDATE_REVISION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
         ;;
     'inspect --no-tags')
         if [ -n "$INSPECT_ERROR" ]; then
@@ -33,7 +33,7 @@ case "$1 $2" in
         [ "$3" = --preserve-digests ]
         [ "$4" = --digestfile ]
         [ "$6" = "docker://ghcr.io/$GITHUB_REPOSITORY@$EXPECTED_DIGEST" ]
-        [ "$7" = "docker://ghcr.io/$GITHUB_REPOSITORY-release:v0.1.0-beta.1" ]
+        [ "$7" = "docker://ghcr.io/$GITHUB_REPOSITORY-release:v0.1.0-beta.1${TARGET_SUFFIX:-}" ]
         printf '%s\n' "$EXPECTED_DIGEST" > "$5"
         printf '%s\n' "$EXPECTED_DIGEST" > "$REGISTRY_STATE"
         touch "$REGISTRY_STATE.copied"
@@ -64,9 +64,9 @@ class ReleasePromotionTests(unittest.TestCase):
             "INSPECT_ERROR": "",
         }
 
-    def promote(self):
+    def promote(self, *args):
         return subprocess.run(
-            ["bash", str(SCRIPT), "v0.1.0-beta.1", DIGEST, REVISION],
+            ["bash", str(SCRIPT), "v0.1.0-beta.1", DIGEST, REVISION, *args],
             env=self.env,
             capture_output=True,
             text=True,
@@ -101,3 +101,9 @@ class ReleasePromotionTests(unittest.TestCase):
         self.env["CANDIDATE_REVISION"] = "d" * 40
         self.assertNotEqual(self.promote().returncode, 0)
         self.assertFalse(self.copied.exists())
+
+    def test_gpu_promotion_requires_gpu_variant_and_separate_tag(self):
+        self.assertNotEqual(self.promote("gpu").returncode, 0)
+        self.env.update(CANDIDATE_VARIANT="gpu", TARGET_SUFFIX="-gpu")
+        result = self.promote("gpu")
+        self.assertEqual(result.returncode, 0, result.stderr)

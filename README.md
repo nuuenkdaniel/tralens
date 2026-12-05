@@ -9,16 +9,14 @@ and Docker Compose v2. The image includes the web reader, Paddle OCR models, Eng
 
 ### Get the reader
 
-For a versioned release, download its Compose bundle from [GitHub Releases](https://github.com/nuuenkdaniel/tralens/releases). The bundle pins the tested image by digest. To try the current development build, get its matching Compose file and image:
+For a versioned release, download its Compose bundle from [GitHub Releases](https://github.com/nuuenkdaniel/tralens/releases). New bundles pin the CPU and NVIDIA GPU images by digest. For the development channel, clone the matching Compose setup:
 
 ```sh
 git clone --branch dev https://github.com/nuuenkdaniel/tralens.git
 cd tralens
-export TRALENS_IMAGE="ghcr.io/nuuenkdaniel/tralens-dev:dev-$(git rev-parse HEAD)"
-docker compose pull reader
 ```
 
-Save that exact `TRALENS_IMAGE` value in `.env` when you create it below so future Compose commands use the same image. For a local source build, follow the [build instructions](#build-from-source).
+For a local source build, follow the [build instructions](#build-from-source).
 
 ### Start the reader
 
@@ -34,7 +32,6 @@ install -d -m 700 tralens-data/library tralens-data/config \
   tralens-data/state tralens-data/models tralens-data/assets tralens-data/ollama
 ```
 
-If `TRALENS_IMAGE` points to GHCR, run `docker compose pull reader` first.
 For local translation on a fresh machine, start the optional Ollama container and download the model once.
 
 ```sh
@@ -48,7 +45,7 @@ If you already run Ollama, pull the same model on that host and set `TRALENS_OLL
 ./reader-up.sh
 ```
 
-The launcher uses an NVIDIA GPU for page OCR and language detection when Docker can expose it and Paddle can run a CUDA computation. On the first GPU start it builds a local CUDA 12.9 image from the selected reader image and downloads several GB of dependencies. CPU-only installations use the base image. Run the launcher from the Compose project directory for updates and configuration changes so it reapplies GPU access. Existing libraries, accounts, and the queue use the same mounts in either mode.
+Run `./reader-up.sh` from the Compose directory. It pulls the prebuilt Linux x86-64 GPU image when Docker exposes an NVIDIA GPU, checks that Paddle can compute on it, and starts the reader with Compose. CPU-only hosts use the smaller CPU image. The development tags are `ghcr.io/nuuenkdaniel/tralens-dev:dev` and `:dev-gpu`. To pin a development commit, set `TRALENS_IMAGE` to `:dev-<full commit SHA>` in that same package. The launcher selects its `-gpu` sibling automatically. Digest-pinned deployments supply both `TRALENS_IMAGE` and `TRALENS_GPU_IMAGE`. Existing libraries, accounts, and the queue use the same mounts in either mode.
 
 GPU hosts need an NVIDIA driver compatible with CUDA 12.9 and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Set `TRALENS_OCR_DEVICE=cpu` in `.env` to force CPU or `gpu:0` to require the first visible GPU and report an error if it is unavailable. Reader startup logs show the selected device. Ollama and inpainting have separate device settings. For a configured LaMa checkpoint, set `"device": "cuda"` in its model JSON to use the CUDA provider bundled in the GPU image.
 
@@ -211,11 +208,10 @@ The reader defaults to 64 GiB for the library database and retained job files to
 
 Stop the reader before backing up. Protect backups as they may contain owner keys and OAuth credentials. Restore into an empty directory while the reader is stopped, preserving ownership and permissions. On a backup containing the reader_sessions table, run `DELETE FROM reader_sessions;` in the restored `reader.sqlite3` before starting the reader to discard saved logins, including any revoked since the backup. Use the same image version for the first start after restoring. Store the data on a local filesystem with file locks and atomic renames.
 
-Before upgrading, save the current digest-pinned `TRALENS_IMAGE` and take a stopped backup. Change `TRALENS_IMAGE` to the new release digest, check the release notes, and run:
+Before upgrading, save both image references and take a stopped backup. For a release upgrade, use the new bundle’s launcher, Compose files, and two digest pins with your existing settings and data paths. To refresh the selected image, run:
 
 ```sh
-docker compose pull reader
-./reader-up.sh
+./reader-up.sh --pull
 ```
 
 To roll back, stop the reader, restore the pre-upgrade backup, and recreate the service with its original image digest. A newer image can migrate SQLite or job records. Use the same state directory when multiple separate libraries share an Ollama endpoint so Tralens can coordinate inference.
@@ -233,10 +229,12 @@ To roll back, stop the reader, restore the pre-upgrade backup, and recreate the 
 
 ## Build from source
 
-Clone the release tag or branch you want. Follow the README for `.env` and directories. Compose uses `tralens:local` by default. If your `.env` pins a release image, set `TRALENS_IMAGE=tralens:local` for the source build.
+Clone the release tag or branch you want. Follow the README for `.env` and directories. Set `TRALENS_IMAGE=tralens:local` in `.env` for a source build and remove any release `TRALENS_GPU_IMAGE` pin. On an NVIDIA host, build its GPU sibling as well.
 
 ```sh
 docker compose -f compose.yml -f compose.build.yml build reader
+# For GPU hosts building from source:
+docker build --build-arg TRALENS_BASE_IMAGE=tralens:local -t tralens:local-gpu - < deploy/Dockerfile.ocr-gpu
 ./reader-up.sh
 ```
 
@@ -304,7 +302,7 @@ of a completed job from a stopped backup.
 
 1. Create the beta tag, such as `v0.2.0-beta.1`, on the approved tip of
    `main`. Run **Stage public beta** from that commit on `main` with the tag and exact
-   candidate digest. Confirm that the acceptance checklist is complete and
+   CPU and GPU candidate digests. Confirm that the acceptance checklist is complete and
    approve the environment deployment.
 2. The workflow pulls and tests that digest, then copies it into the separate
    `ghcr.io/nuuenkdaniel/tralens-release` package. It refuses to replace a
@@ -313,7 +311,7 @@ of a completed job from a stopped backup.
 3. After redistribution is cleared, make only the release package public.
    GitHub treats this change as permanent. Verify that the repository has
    Actions access to the package. [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
-4. Run **Verify public beta image** from `main` with the tag and digest. It
+4. Run **Verify public beta image** from `main` with the tag and both digests. It
    tests anonymous pulls of the tag and digest on a fresh runner. Download
    the draft's Compose bundle and check that its `.env.example` contains
    the same digest. Publish the draft prerelease after these checks pass.

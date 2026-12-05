@@ -1,6 +1,7 @@
 ARG TRALENS_BASE_IMAGE
 FROM ${TRALENS_BASE_IMAGE}
 
+LABEL io.tralens.variant="gpu"
 USER root
 # The CPU and CUDA distributions both own the paddle/ package. Replace it in
 # this derived image only. The CUDA wheel pins its NVIDIA runtime dependencies.

@@ -4,6 +4,8 @@ set -euo pipefail
 version=$1
 digest=$2
 revision=$3
+variant=${4:-cpu}
+[[ $variant == cpu || $variant == gpu ]]
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
@@ -11,10 +13,12 @@ revision=$3
 repository=$GITHUB_REPOSITORY
 source="ghcr.io/$repository@$digest"
 target="ghcr.io/$repository-release:$version"
+if [[ $variant == gpu ]]; then target+=-gpu; fi
 
 skopeo inspect --config "docker://$source" |
-    jq -e --arg revision "$revision" --arg source "$GITHUB_SERVER_URL/$repository" '
+    jq -e --arg variant "$variant" --arg revision "$revision" --arg source "$GITHUB_SERVER_URL/$repository" '
         .os == "linux" and .architecture == "amd64" and
+        .config.Labels["io.tralens.variant"] == $variant and
         .config.Labels["org.opencontainers.image.revision"] == $revision and
         .config.Labels["org.opencontainers.image.source"] == $source
     ' >/dev/null
