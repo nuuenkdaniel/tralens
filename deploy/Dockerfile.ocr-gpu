@@ -1,0 +1,19 @@
+ARG TRALENS_BASE_IMAGE
+FROM ${TRALENS_BASE_IMAGE}
+
+USER root
+# The CPU and CUDA distributions both own the paddle/ package. Replace it in
+# this derived image only. The CUDA wheel pins its NVIDIA runtime dependencies.
+RUN /usr/local/bin/python -m pip --python /app/.venv uninstall -y paddlepaddle \
+    && /usr/local/bin/python -m pip --python /app/.venv install --no-cache-dir \
+       'https://paddle-whl.cdn.bcebos.com/stable/cu129/paddlepaddle-gpu/paddlepaddle_gpu-3.3.1-cp312-cp312-linux_x86_64.whl#sha256=03fc5211183ba20ef71e63a35e589fd386a8805c1011c3a409a0e5b118be4668' \
+    && python -c "from importlib.metadata import version; assert version('paddlepaddle-gpu') == '3.3.1'"
+
+# Make the same CUDA libraries available to the standalone LaMa worker.
+RUN /usr/local/bin/python -m pip --python /app/.venv uninstall -y onnxruntime \
+    && /usr/local/bin/python -m pip --python /app/.venv install --no-cache-dir 'onnxruntime-gpu==1.23.2' \
+    && printf '%s\n' /app/.venv/lib/python3.12/site-packages/nvidia/*/lib > /etc/ld.so.conf.d/tralens-cuda.conf \
+    && ldconfig
+
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER 1000:1000

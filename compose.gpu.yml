@@ -1,0 +1,9 @@
+services:
+  reader:
+    image: ${TRALENS_GPU_IMAGE:?Use reader-up.sh to prepare the GPU image}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - count: all
+              capabilities: [gpu]

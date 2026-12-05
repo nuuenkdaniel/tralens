@@ -5,11 +5,11 @@ source_dir=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 cp "$source_dir/compose.yml" "$work/"
 cd "$work"
-compose=(docker compose --file "$work/compose.yml" --project-name "tralens-smoke-${RANDOM}${RANDOM}")
+export COMPOSE_FILE="$work/compose.yml" COMPOSE_PROJECT_NAME="tralens-smoke-${RANDOM}${RANDOM}"
 
 cleanup() {
-    "${compose[@]}" logs --no-color reader || true
-    "${compose[@]}" down || true
+    docker compose logs --no-color reader || true
+    docker compose down || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -26,18 +26,18 @@ unset COMPOSE_PROFILES TRALENS_ORIGIN TRALENS_FONTS TRALENS_OLLAMA TRALENS_OCR_R
 install -d -m 700 tralens-data/{library,config,state,models,assets}
 
 export TRALENS_REGISTRATION=open
-"${compose[@]}" up -d --wait --wait-timeout 90 --pull never
+"$source_dir/reader-up.sh"
 curl -fsS "http://127.0.0.1:$TRALENS_PORT/healthz"
-"${compose[@]}" exec -T reader python - < "$source_dir/tests/compose_smoke.py"
+docker compose exec -T reader python - < "$source_dir/tests/compose_smoke.py"
 export TRALENS_ORIGIN=https://tralens.example
-"${compose[@]}" up -d --wait --wait-timeout 90 --pull never
-"${compose[@]}" exec -T reader python - < "$source_dir/tests/compose_smoke.py" | tee smoke-result.json
+"$source_dir/reader-up.sh"
+docker compose exec -T reader python - < "$source_dir/tests/compose_smoke.py" | tee smoke-result.json
 
-"${compose[@]}" down
+docker compose down
 tar -cf backup.tar tralens-data
 mv tralens-data original-data
 tar -xf backup.tar
 export TRALENS_REGISTRATION=closed
-"${compose[@]}" up -d --wait --wait-timeout 90 --pull never
+"$source_dir/reader-up.sh"
 job=$(python3 -c 'import json; print(json.load(open("smoke-result.json"))["job"])')
-"${compose[@]}" exec -T reader python - "$job" < "$source_dir/tests/compose_smoke.py"
+docker compose exec -T reader python - "$job" < "$source_dir/tests/compose_smoke.py"
