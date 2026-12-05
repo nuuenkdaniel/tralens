@@ -57,6 +57,7 @@ class Config:
     reader_mode: bool = False
     frontier_provider: str = "chatgpt"
     render_diagnostics: bool = False
+    ocr_cpu_threads: int = 1
 
 
 def options(value, *, render_enabled):
@@ -151,13 +152,15 @@ def selected_text(unit):
         if revision(r) == unit.get('selected_revision')), '')
 
 
-def execute_job(config, job):
+def execute_job(config, job, *, local_keep_alive=60):
     """Only this worker invokes the existing coordinator/workflow."""
     settings = job['options']
     kwargs = dict(device=config.device, model_root=config.model_root, run_local_ocr=True,
         run_local_model=settings['mode'] != 'ocr', model=config.model, profile=config.profile,
         endpoint=config.endpoint, max_attempts=settings['max_attempts'],
         allow_fragment_previews=settings['allow_fragments'], translation_policy=settings['translation_policy'])
+    if config.device == 'cpu' and config.ocr_cpu_threads != 1:
+        kwargs['ocr_cpu_threads'] = config.ocr_cpu_threads
     language = settings.get('source_language', 'ja')
     kwargs['source_language'] = language
     from ..translation.luna import MODELS
@@ -180,6 +183,7 @@ def execute_job(config, job):
             if model == 'local' and config.model in ('translategemma:27b','translategemma:12b'):
                 # The Ollama request can include paging a cold model into GPU memory.
                 kwargs['timeout'] = min(300, config.job_seconds)
+                kwargs['keep_alive'] = local_keep_alive
                 if config.profile == 'translategemma':
                     kwargs['translation_context'] = 'sound-effects'
             from PIL import Image

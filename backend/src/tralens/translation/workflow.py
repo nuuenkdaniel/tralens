@@ -210,7 +210,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                 allow_fragment_previews=False, review_ocr=False, review_model="qwen3.8:latest",
                 max_review_attempts=4, review_timeout=90, review_runtime=None, cancelled=lambda:False,
                 translation_policy='coverage-first', ocr_detect=None, ocr_refine=None, translation_context='isolated', source_localization=False,
-                luna_mode=None, related_pages=(), source_language="ja"):
+                luna_mode=None, related_pages=(), source_language="ja", ocr_cpu_threads=1):
     """Injected OCR factory is workflow-owned; an injected translation runtime is caller-owned.
 
     Invalid arguments/paths are rejected before creating any engine. Runtime/engine
@@ -284,7 +284,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
     from .contracts import Style
     style = Style(source_language=LANGUAGES[source_language])
     ocr_profile = "v6_korean" if source_language == "ko" else DEFAULT_PROFILE
-    paddle = resolve_profile(ocr_profile, device=device, model_root=model_root)
+    paddle = resolve_profile(ocr_profile, device=device, model_root=model_root, cpu_threads=ocr_cpu_threads)
     if ocr_factory is None:
         validate_runtime(paddle.settings())
     image = Path(image).expanduser().resolve(strict=True)
@@ -380,7 +380,8 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                 from ..ocr import OCR
                 ocr_factory = OCR
             engine = ocr_factory(str(image), device=device, model_root=str(Path(model_root).expanduser()),
-                                 model_profile=ocr_profile, enable_manga_ocr=False)
+                                 model_profile=ocr_profile, enable_manga_ocr=False,
+                                 **({"cpu_threads": ocr_cpu_threads} if ocr_cpu_threads != 1 else {}))
             if source_language != "ja":
                 engine.source_language = source_language
             engine.process_images(propose_units=True, complementary_ownership=True, regroup_companions=True)

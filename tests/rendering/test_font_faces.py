@@ -50,6 +50,14 @@ class FontFaces(unittest.TestCase):
             if index is not None:record['face_index']=index
             self.manifest['fonts'].append(record)
 
+    def test_checksum_pads_partial_words_and_wraps(self):
+        for n in range(13):
+            data = bytes(range(255, 255-n, -1))
+            expected = sum(int.from_bytes(data[i:i+4].ljust(4, b'\0'), 'big')
+                           for i in range(0, n, 4)) & 0xffffffff
+            for value in (data, bytearray(data)):
+                self.assertEqual(f.checksum(value), expected)
+
     def test_explicit_face_keeps_glyph_metrics_and_checksum(self):
         data=collection(synthetic_font(),cjk_font())
         for i in (0,1):

@@ -78,6 +78,11 @@ class WorkflowTests(unittest.TestCase):
                                             model_profile="v6_medium", enable_manga_ocr=False)
         self.engine.ocr.close.assert_called_once()
 
+    def test_cpu_thread_override_matches_recorded_ocr_settings(self):
+        result = self.run_flow(ocr_cpu_threads=4)
+        self.assertEqual(self.factory.call_args.kwargs['cpu_threads'], 4)
+        self.assertEqual(result['settings']['ocr_profile']['settings']['cpu_threads'], 4)
+
     def test_injected_generalist_results_bound_raw_retained_and_no_render(self):
         provider = Mock(side_effect=self.provider)
         with patch.object(Text_Box, "transformed", side_effect=AssertionError("never transform")):
