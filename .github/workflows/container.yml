@@ -10,7 +10,7 @@ on:
 jobs:
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 70
     concurrency:
       group: tralens-image-${{ github.ref }}
       queue: max
@@ -23,6 +23,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Make room for the CUDA runtime on the publish runner
+        if: inputs.publish
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Build the Linux image
         run: |
           docker compose --profile ollama --profile setup config --quiet
@@ -36,7 +39,14 @@ jobs:
             --tag "$TRALENS_IMAGE" .
       - name: Test bundled OCR, reader accounts, and backup restoration
         run: bash deploy/smoke-compose.sh
-      - name: Publish verified image
+      - name: Build and check the GPU variant of the tested reader
+        if: inputs.publish
+        run: |
+          docker build --platform linux/amd64 --build-arg "TRALENS_BASE_IMAGE=$TRALENS_IMAGE" \
+            -t tralens:ci-gpu - < deploy/Dockerfile.ocr-gpu
+          docker run --rm --network none --entrypoint python tralens:ci-gpu -c \
+            "from importlib.metadata import version; import onnxruntime as ort; assert version('paddlepaddle-gpu') == '3.3.1' and 'CUDAExecutionProvider' in ort.get_available_providers()"
+      - name: Publish verified images
         if: inputs.publish
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -44,9 +54,9 @@ jobs:
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           publish_tag() {
-            local ref="$REGISTRY_IMAGE:$1"
+            local ref="$REGISTRY_IMAGE:$2"
             local output digest
-            docker tag "$TRALENS_IMAGE" "$ref"
+            docker tag "$1" "$ref"
             output=$(docker push "$ref" | tee /dev/stderr)
             digest=$(awk '/ digest: sha256:/ { print $(NF-2) }' <<< "$output")
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -55,8 +65,10 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == dev ]]; then
             REGISTRY_IMAGE="${REGISTRY_IMAGE}-dev"
           fi
-          publish_tag "$GITHUB_REF_NAME-$GITHUB_SHA"
+          publish_tag tralens:ci-gpu "$GITHUB_REF_NAME-$GITHUB_SHA-gpu"
+          publish_tag "$TRALENS_IMAGE" "$GITHUB_REF_NAME-$GITHUB_SHA"
           branch_tip=$(git ls-remote --exit-code origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)
           if [[ "$branch_tip" == "$GITHUB_SHA" ]]; then
-            publish_tag "$GITHUB_REF_NAME"
+            publish_tag tralens:ci-gpu "$GITHUB_REF_NAME-gpu"
+            publish_tag "$TRALENS_IMAGE" "$GITHUB_REF_NAME"
           fi
