@@ -27,6 +27,7 @@ jobs:
         run: |
           docker compose --profile ollama --profile setup config --quiet
           TRALENS_GPU_IMAGE=tralens:gpu-check docker compose -f compose.yml -f compose.gpu.yml config --quiet
+          TRALENS_GPU_IMAGE=tralens:gpu-check docker compose -f compose.yml -f compose.gpu-cdi.yml config --quiet
           docker build --pull --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \

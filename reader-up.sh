@@ -29,8 +29,17 @@ if [[ $device == cpu ]]; then
 fi
 # An unconditional Compose GPU reservation prevents CPU-only hosts from even
 # creating the reader. Ask the daemon before adding that reservation.
-if ! docker run --rm --pull never --network none --gpus all --entrypoint /bin/sh "$base" -c 'test -c /dev/nvidiactl' >/dev/null 2>&1; then
-    fallback "Docker did not expose an NVIDIA GPU. GPU containers require the NVIDIA Container Toolkit."
+gpu_args=(--device nvidia.com/gpu=all)
+override_gpu=compose.gpu-cdi.yml
+gpu_visible() {
+    docker run --rm --pull never --network none "${gpu_args[@]}" --entrypoint /bin/sh "$base" -c 'test -c /dev/nvidiactl' >/dev/null 2>&1
+}
+if ! gpu_visible; then
+    gpu_args=(--gpus all)
+    override_gpu=compose.gpu.yml
+    if ! gpu_visible; then
+        fallback "Docker did not expose an NVIDIA GPU. GPU containers require the NVIDIA Container Toolkit."
+    fi
 fi
 
 id=$(docker image inspect --format '{{.Id}}' "$base")
@@ -39,7 +48,7 @@ docker build --build-arg "TRALENS_BASE_IMAGE=$base" -t "$TRALENS_GPU_IMAGE" - < 
 
 target=$device
 if [[ $target == auto ]]; then target=gpu:0; fi
-if ! docker run --rm --pull never --network none --read-only --tmpfs /tmp --gpus all --entrypoint python \
+if ! docker run --rm --pull never --network none --read-only --tmpfs /tmp "${gpu_args[@]}" --entrypoint python \
     "$TRALENS_GPU_IMAGE" -c 'import sys; sys.path.insert(0,"/app/backend/src"); from tralens.ocr.device import reader_device; reader_device(sys.argv[1])' "$target"; then
     fallback "Paddle could not execute on $target in the CUDA image."
 fi
@@ -54,4 +63,4 @@ if [[ -z $files ]]; then
         if [[ -f $override ]]; then files+="$sep$override"; break; fi
     done
 fi
-COMPOSE_FILE="$files$sep$assets/compose.gpu.yml" docker compose up -d --wait --wait-timeout 180 --pull never reader
+COMPOSE_FILE="$files$sep$assets/$override_gpu" docker compose up -d --wait --wait-timeout 180 --pull never reader

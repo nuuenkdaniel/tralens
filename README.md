@@ -50,7 +50,7 @@ If you already run Ollama, pull the same model on that host and set `TRALENS_OLL
 
 The launcher uses an NVIDIA GPU for page OCR and language detection when Docker can expose it and Paddle can run a CUDA computation. On the first GPU start it builds a local CUDA 12.9 image from the selected reader image and downloads several GB of dependencies. CPU-only installations use the base image. Run the launcher from the Compose project directory for updates and configuration changes so it reapplies GPU access. Existing libraries, accounts, and the queue use the same mounts in either mode.
 
-GPU hosts need an NVIDIA driver compatible with CUDA 12.9 and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Set `TRALENS_OCR_DEVICE=cpu` in `.env` to force CPU or `gpu:0` to require the first visible GPU and report an error if it is unavailable. Reader startup logs show the selected device. Ollama and inpainting have separate device settings.
+GPU hosts need an NVIDIA driver compatible with CUDA 12.9 and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Set `TRALENS_OCR_DEVICE=cpu` in `.env` to force CPU or `gpu:0` to require the first visible GPU and report an error if it is unavailable. Reader startup logs show the selected device. Ollama and inpainting have separate device settings. For a configured LaMa checkpoint, set `"device": "cuda"` in its model JSON to use the CUDA provider bundled in the GPU image.
 
 Open [http://127.0.0.1:7871](http://127.0.0.1:7871) on the host. From another
 computer, use `ssh -N -L 7871:127.0.0.1:7871 user@server` and open that same URL.
