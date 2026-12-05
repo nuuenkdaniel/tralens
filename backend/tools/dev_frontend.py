@@ -45,7 +45,8 @@ def main(argv=None, *, reader=False):
     parser.add_argument('--output-root', type=Path, default=BACKEND.parent/'test-results'/('web-reader' if reader else 'dev-frontend'))
     parser.add_argument('--model-root', type=Path, default=Path.home()/'.cache/tralens/paddle-v6-models',
                         help='existing v6 medium exports (default: ~/.cache/tralens/paddle-v6-models); never downloaded')
-    parser.add_argument('--device', default='cpu')
+    parser.add_argument('--device', default=os.environ.get('TRALENS_OCR_DEVICE', 'auto' if reader else 'cpu'),
+                        help='Paddle OCR device: auto, cpu, or gpu:N')
     parser.add_argument('--fonts', type=Path, help='explicit licensed font manifest; enables rendering')
     parser.add_argument('--font-id')
     parser.add_argument('--model', default='translategemma:27b')
@@ -92,6 +93,8 @@ def main(argv=None, *, reader=False):
     if not 1 <= args.port <= 65535:
         parser.error('port must be 1–65535')
     try:
+        from tralens.ocr.device import reader_device
+        args.device = reader_device(args.device)
         host = str(ipaddress.IPv4Address(args.host))
         endpoint = configured_endpoint(args.endpoint)
         if reader and args.check_assets:
@@ -138,6 +141,7 @@ def main(argv=None, *, reader=False):
         if host != '127.0.0.1':
             print('Network access enabled: reachable clients can inspect artifacts and start runs. '
                   'Use only trusted networks; this development viewer has no user authentication.', flush=True)
+        print(f'Paddle OCR device: {args.device}', flush=True)
         print(f'Ollama endpoint: {endpoint}', flush=True)
         if args.fonts and args.text_mask_model is None:
             print('Warning: no --text-mask-model. Replace all text will erase whole OCR boxes, '

@@ -99,14 +99,16 @@ jobs:
           bash deploy/promote-release.sh "$VERSION" "$DIGEST" "$RELEASE_REVISION"
 
           bundle=$(mktemp -d)
-          cp compose.yml .env.example "$bundle/"
+          mkdir -p "$bundle/deploy"
+          cp compose.yml compose.gpu.yml reader-up.sh .env.example "$bundle/"
+          cp deploy/Dockerfile.ocr-gpu "$bundle/deploy/"
           image="ghcr.io/$GITHUB_REPOSITORY-release@$DIGEST"
           printf '\nTRALENS_IMAGE=%s\n' "$image" >> "$bundle/.env.example"
           archive="tralens-compose-$VERSION.tar.gz"
           apk="tralens-android-$VERSION.apk"
           assets=("$archive" "$archive.sha256" "$apk" "$apk.sha256")
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            -czf "$archive" -C "$bundle" compose.yml .env.example
+            -czf "$archive" -C "$bundle" compose.yml compose.gpu.yml deploy/Dockerfile.ocr-gpu reader-up.sh .env.example
           sha256sum "$archive" > "$archive.sha256"
           sha256sum -c "$archive.sha256"
           extracted=$(mktemp -d)

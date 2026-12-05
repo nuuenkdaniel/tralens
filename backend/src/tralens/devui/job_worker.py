@@ -28,7 +28,7 @@ def main(request):
         if len(data) <= 16384:
             lama = json.loads(data)
             gpu_enabled = lama.get('backend') == 'lama-onnx-512' and lama.get('device') == 'cuda'
-    if not gpu_enabled:
+    if not gpu_enabled and not doc['config'].get('device', 'cpu').startswith('gpu:'):
         resource.setrlimit(resource.RLIMIT_AS,(12*1024**3,12*1024**3))
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
     from tralens.devui.server import Config,execute_job

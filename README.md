@@ -5,7 +5,7 @@ Tralens is a self-hosted manga reader that translates Japanese, Chinese, and Kor
 ## Quick start
 
 Docker Compose is the recommended install on **Linux x86-64** with Docker Engine
-and Docker Compose v2. The image includes the web reader, CPU OCR models, English lettering fonts, PDF tools, and classical inpainting. Ollama can use CPU or a supported GPU.
+and Docker Compose v2. The image includes the web reader, Paddle OCR models, English lettering fonts, PDF tools, and classical inpainting. Ollama can use CPU or a supported GPU.
 
 ### Get the reader
 
@@ -45,8 +45,12 @@ docker compose exec ollama ollama pull translategemma:12b
 If you already run Ollama, pull the same model on that host and set `TRALENS_OLLAMA` if its address differs from the default. ChatGPT-only owners can skip Ollama and select a GPT model before importing. Start the reader with the OCR models already in the image.
 
 ```sh
-docker compose up -d --wait --pull never
+./reader-up.sh
 ```
+
+The launcher uses an NVIDIA GPU for page OCR and language detection when Docker can expose it and Paddle can run a CUDA computation. On the first GPU start it builds a local CUDA 12.9 image from the selected reader image and downloads several GB of dependencies. CPU-only installations use the base image. Run the launcher from the Compose project directory for updates and configuration changes so it reapplies GPU access. Existing libraries, accounts, and the queue use the same mounts in either mode.
+
+GPU hosts need an NVIDIA driver compatible with CUDA 12.9 and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Set `TRALENS_OCR_DEVICE=cpu` in `.env` to force CPU or `gpu:0` to require the first visible GPU and report an error if it is unavailable. Reader startup logs show the selected device. Ollama and inpainting have separate device settings.
 
 Open [http://127.0.0.1:7871](http://127.0.0.1:7871) on the host. From another
 computer, use `ssh -N -L 7871:127.0.0.1:7871 user@server` and open that same URL.
@@ -144,7 +148,7 @@ curl -fsS http://127.0.0.1:11434/api/tags
 ollama list
 ```
 
-Compose defaults to `translategemma:12b`. For 27B, pull `translategemma:27b` and set `TRALENS_MODEL` to match. If you configure a different local model family, use `TRALENS_MODEL_PROFILE=generalist`. Restart with `docker compose up -d --wait`. Choose **Local** in reader Settings. Set `TRALENS_FRONTIER_PROVIDER=disabled` to hide GPT models and disable the ChatGPT integration.
+Compose defaults to `translategemma:12b`. For 27B, pull `translategemma:27b` and set `TRALENS_MODEL` to match. If you configure a different local model family, use `TRALENS_MODEL_PROFILE=generalist`. Restart with `./reader-up.sh`. Choose **Local** in reader Settings. Set `TRALENS_FRONTIER_PROVIDER=disabled` to hide GPT models and disable the ChatGPT integration.
 
 ## Remote access over HTTPS
 
@@ -153,7 +157,7 @@ For personal access, an SSH tunnel from your computer can reach the loopback rea
 For HTTPS access from your own devices, set `TRALENS_ORIGIN=https://manga.example.com` in `.env` using the exact browser origin without a trailing slash. Configure the proxy below and start the reader. On a fresh HTTPS install, retrieve the private first-time setup link on the server:
 
 ```sh
-docker compose up -d --wait
+./reader-up.sh
 docker compose exec reader cat /library/owner-setup.url
 ```
 
@@ -211,7 +215,7 @@ Before upgrading, save the current digest-pinned `TRALENS_IMAGE` and take a stop
 
 ```sh
 docker compose pull reader
-docker compose up -d --wait --pull never
+./reader-up.sh
 ```
 
 To roll back, stop the reader, restore the pre-upgrade backup, and recreate the service with its original image digest. A newer image can migrate SQLite or job records. Use the same state directory when multiple separate libraries share an Ollama endpoint so Tralens can coordinate inference.
@@ -233,12 +237,12 @@ Clone the release tag or branch you want. Follow the README for `.env` and direc
 
 ```sh
 docker compose -f compose.yml -f compose.build.yml build reader
-docker compose up -d --wait --pull never
+./reader-up.sh
 ```
 
 The image includes DejaVu Sans and Comic Neue. It uses the pinned PaddleOCR detector and recognizer under `/opt/tralens/ocr`. To use an external copy, set `TRALENS_OCR_ROOT=/models` and place the exports in `TRALENS_MODELS`. The optional `docker compose run --rm setup` command copies the bundled exports into that directory. To use a licensed custom static font, place it and its license under `tralens-data/assets` and point `TRALENS_FONTS` at its manifest under `/assets`. Use container paths and hashes in the manifest. Set `default_font_id` in a manifest with multiple faces. Classical inpainting runs on CPU. Auto uses the inpainting backends configured on the server. The base image supplies classical inpainting. GPU SDXL requires a compatible GPU runtime and local weights. The pinned LaMa checkpoint is supported for private noncommercial evaluation only. See the [model notices](THIRD_PARTY_NOTICES.txt) before adding checkpoints.
 
-Set `TRALENS_OCR_CPU_THREADS=8` in the Compose `.env` to run Paddle page OCR with eight threads. Apply the change with `docker compose up -d reader`. The default is one thread. On an Intel Core i7-13700K, a six-page Japanese chapter averaged 117.3 seconds of OCR with four threads and 110.2 seconds with eight. Total chapter time with TranslateGemma 27B and Auto inpainting fell from 206.3 to 199.8 seconds. All 87 detected strings and polygons matched, and all six translated images were byte-identical across two runs per setting.
+Set `TRALENS_OCR_CPU_THREADS=8` in the Compose `.env` to run Paddle page OCR with eight threads. Apply the change with `./reader-up.sh`. The default is one thread. On an Intel Core i7-13700K, a six-page Japanese chapter averaged 117.3 seconds of OCR with four threads and 110.2 seconds with eight. Total chapter time with TranslateGemma 27B and Auto inpainting fell from 206.3 to 199.8 seconds. All 87 detected strings and polygons matched, and all six translated images were byte-identical across two runs per setting.
 
 If you configure LaMa, its model JSON accepts an optional `"threads": 4` setting for CPU inference. The default is 2 and the supported range is 1–4. This also applies when Auto selects LaMa.
 
