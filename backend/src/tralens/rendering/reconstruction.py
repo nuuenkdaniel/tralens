@@ -140,7 +140,8 @@ def prepare_reader_lama(path):
         worker = Path(__file__).with_name('reconstruction_worker.py')
         try:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-            run = subprocess.run([config['python'], str(worker), config['model'], str(lama_threads(config))],
+            entry = 'import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])["warmup"](sys.argv[2], int(sys.argv[3])))'
+            run = subprocess.run([config['python'], '-c', entry, str(worker), config['model'], str(lama_threads(config))],
                                  env={**os.environ, 'CUDA_CACHE_PATH': str(cache)}, timeout=120, check=False)
             if run.returncode in (0, 75):
                 device = 'cuda'

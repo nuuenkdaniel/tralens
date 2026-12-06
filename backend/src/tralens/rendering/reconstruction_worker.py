@@ -206,7 +206,3 @@ def warmup(model_path, threads):
         raise
     print(f'LaMa CUDA cache ready at {os.environ["CUDA_CACHE_PATH"]}', flush=True)
     return 0
-
-
-if __name__ == '__main__':
-    sys.exit(warmup(sys.argv[1], int(sys.argv[2])))
