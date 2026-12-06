@@ -116,6 +116,9 @@ def main(argv=None, *, reader=False):
                 parser.error(f'Check the font manifest and font ID. {error}')
             if os.environ.get('TMPDIR'):
                 Path(os.environ['TMPDIR']).mkdir(mode=0o700, parents=True, exist_ok=True)
+        if reader and args.reconstruction_config:
+            from tralens.rendering.reconstruction import prepare_reader_lama
+            prepare_reader_lama(args.reconstruction_config)
         if args.crop_reader_model is not None:
             from tralens.ocr.hayai_adapter import verify_snapshot
             verify_snapshot(args.crop_reader_model)

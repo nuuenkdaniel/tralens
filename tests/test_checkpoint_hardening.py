@@ -95,6 +95,27 @@ class Hardening(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(rec.BindingError):
                 rec.model_identity({**config, 'threads': value})
 
+    def test_lama_recognizes_both_cuda_allocation_errors(self):
+        for detail in ('Failed to allocate memory for requested buffer of size 589824',
+                       'BFCArena::AllocateRawInternal() Available memory of 0 is smaller than requested bytes of 589824'):
+            self.assertTrue(worker.cuda_oom(RuntimeError(detail)))
+        self.assertFalse(worker.cuda_oom(ValueError('LaMa worker device does not match the validated configuration')))
+
+    def test_lama_oom_retries_same_request_and_stays_on_cpu_for_page(self):
+        page = rec.PageLamaWorker()
+        with patch.object(page, '_run', side_effect=[rec.CudaOutOfMemory(), None, None]) as run:
+            for _ in range(2):
+                page.run('python', 'worker', 'cuda', {}, self.root, 30)
+        self.assertEqual([call.args[2] for call in run.call_args_list],
+                         ['cuda', 'cpu-after-cuda-oom', 'cpu-after-cuda-oom'])
+        for call in run.call_args_list[1:]:
+            self.assertEqual(call.args[3]['CUDA_VISIBLE_DEVICES'], '')
+            self.assertEqual(call.args[4], self.root)
+        with patch.object(rec.PageLamaWorker, '_run', side_effect=rec.BindingError('changed')) as run:
+            with self.assertRaises(rec.BindingError):
+                rec.PageLamaWorker().run('python', 'worker', 'cuda', {}, self.root, 30)
+            run.assert_called_once()
+
     def test_cuda_lama_binds_device_and_requires_an_active_gpu_provider(self):
         config = {'backend': 'lama-onnx-512', 'sha256': rec.MODEL_SHA256, 'config_revision': 'cfg',
                   'device': 'cuda'}
