@@ -101,11 +101,11 @@ def open_session(ort, model, req, device):
     return session
 
 
-def run_region(directory, device, cache):
+def run_region(directory, device, cache, *, cpu_after_oom=False):
     import numpy as np
     from PIL import Image
     config,req,rgb,mask=inputs(directory)
-    if config.get('device', 'cpu') != device:
+    if config.get('device', 'cpu') != ('cuda' if cpu_after_oom else device):
         raise ValueError('LaMa worker device does not match the validated configuration')
     import onnxruntime as ort
     key = (config, req['limits'])
@@ -136,6 +136,7 @@ def run_region(directory, device, cache):
     (directory/'result.json').write_text(json.dumps({'request_revision':req['revision'],
         'output_pixels_sha256':hashlib.sha256(str((result.dtype.str,result.shape)).encode()+result.tobytes()).hexdigest(),
         'model_sha256':config['sha256'],'backend':'lama-onnx-512','runtime':ort.__version__,
+        **({'fallback_reason':'cuda_out_of_memory'} if cpu_after_oom else {}),
         'providers':session.get_providers(),'session_reused':reused,'load_seconds':load,'inference_seconds':elapsed,
         'views':views,'output_minimum':float(prediction.min()),'output_maximum':float(prediction.max()),
         'peak_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'pid':os.getpid()}))
@@ -148,7 +149,17 @@ def main(directory, device="cpu"):
     run_region(directory, device, {})
 
 
+def cuda_oom(error):
+    message = str(error).lower()
+    return any(marker in message for marker in ('cudaerroroutofmemory', 'cuda_error_out_of_memory',
+        'cuda failure 2: out of memory', 'cudnn_status_alloc_failed', 'cublas_status_alloc_failed',
+        'failed to allocate memory for requested buffer'))
+
+
 def serve(fd, device):
+    cpu_after_oom = device == 'cpu-after-cuda-oom'
+    if cpu_after_oom:
+        device = 'cpu'
     set_limits(device)
     signal.signal(signal.SIGXCPU, signal.SIG_DFL)
     inherited_soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
@@ -164,9 +175,36 @@ def serve(fd, device):
                     limit = min(limit, cap)
             resource.setrlimit(resource.RLIMIT_CPU, (limit, hard))
             try:
-                run_region(directory, device, cache)
+                run_region(directory, device, cache, cpu_after_oom=cpu_after_oom)
             except Exception as error:
                 (directory/'worker-error.txt').write_text(str(error)[:1500])
-                channel.sendall(b'E')
+                channel.sendall(b'M' if device == 'cuda' and cuda_oom(error) else b'E')
                 return
             channel.sendall(b'K')
+
+
+def warmup(model_path, threads):
+    import numpy as np
+    import onnxruntime as ort
+    if 'CUDAExecutionProvider' not in ort.get_available_providers():
+        return 1
+    weights = Path(model_path).read_bytes()
+    if hashlib.sha256(weights).hexdigest() != '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6':
+        raise ValueError('LaMa warmup checkpoint changed')
+    limits = {'threads': threads, 'gpu_arena_bytes': 2*1024**3}
+    try:
+        session = open_session(ort, weights, {'limits': limits}, 'cuda')
+        mask = np.zeros((32, 32), dtype=bool)
+        mask[8:24, 8:24] = True
+        predict(session, np.zeros((32, 32, 3), dtype=np.uint8), mask)
+    except Exception as error:
+        if cuda_oom(error):
+            print('LaMa GPU busy during warmup; page workers will retry on CPU if needed.', flush=True)
+            return 75
+        raise
+    print(f'LaMa CUDA cache ready at {os.environ["CUDA_CACHE_PATH"]}', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(warmup(sys.argv[1], int(sys.argv[2])))

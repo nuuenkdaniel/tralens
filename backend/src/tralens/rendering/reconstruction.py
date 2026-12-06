@@ -66,7 +66,7 @@ def _file_digest(path, size, modified):
     return digest.hexdigest()
 
 
-def configuration(path, policy=None):
+def configuration(path, policy=None, *, reader_device=None):
     """Validate explicit operator config and bytes before any upstream inference."""
     if policy == 'auto':
         # Reader jobs supply configured paths directly. CLI manifests resolve
@@ -109,15 +109,46 @@ def configuration(path, policy=None):
         and config['backend']=='lama-onnx-512' and config['sha256']==MODEL_SHA256
         and config['use_scope']=='private-noncommercial-evaluation', 'unsupported reconstruction configuration/scope')
     lama_threads(config)
-    require(config.get('device', 'cpu') in ('cpu', 'cuda'), 'unsupported LaMa device')
+    require(config.get('device', 'auto') in ('cpu', 'cuda', 'auto'), 'unsupported LaMa device')
     model=Path(config['model']);python=Path(config['python'])
     require(model.is_absolute() and model.is_file() and not model.is_symlink()
         and model.stat().st_size==MODEL_BYTES,'explicit pinned LaMa model unavailable')
     require(hashlib.sha256(model.read_bytes()).hexdigest()==MODEL_SHA256,'reconstruction model digest mismatch')
     require(python.is_absolute() and python.is_file() and os.access(python,os.X_OK),'explicit reconstruction runtime unavailable')
-    return {**config,'config_revision':revision(config),'model_bytes':MODEL_BYTES,
+    configured_revision = revision(config)
+    selected = reader_device or os.environ.get('TRALENS_READER_LAMA_DEVICE')
+    if selected and config.get('device') != 'cpu':
+        require(selected in ('cpu', 'cuda'), 'invalid reader LaMa device')
+        config = {**config, 'device': selected}
+    elif config.get('device') == 'auto':
+        config = {**config, 'device': 'cpu'}
+    return {**config,'config_revision':configured_revision,'model_bytes':MODEL_BYTES,
         'provenance':'Carve/LaMa-ONNX@c3c0c9e468934d62e79c329e35d82dd09ff8c444; upstream checkpoint chain unresolved',
         'commercial_or_distribution_clearance':False}
+
+
+def lama_cuda_env():
+    base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
+    cache = base/'tralens/lama-cuda'
+    return {**os.environ, 'CUDA_CACHE_PATH': str(cache)}
+
+
+def prepare_reader_lama(path):
+    config = configuration(path, 'lama', reader_device='cuda')
+    device = 'cpu'
+    if config.get('device') == 'cuda':
+        env = lama_cuda_env()
+        worker = Path(__file__).with_name('reconstruction_worker.py')
+        try:
+            Path(env['CUDA_CACHE_PATH']).mkdir(mode=0o700, parents=True, exist_ok=True)
+            run = subprocess.run([config['python'], str(worker), config['model'], str(lama_threads(config))],
+                                 env=env, timeout=120, check=False)
+            if run.returncode in (0, 75):
+                device = 'cuda'
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f'LaMa warmup unavailable: {error}', flush=True)
+    os.environ['TRALENS_READER_LAMA_DEVICE'] = device
+    print(f'LaMa reader device: {device}', flush=True)
 
 
 def request(source,binding,bounds,crop,inference,commit,protected,*,attempt,model=None):
@@ -174,11 +205,16 @@ class Budget:
     def available(self):return self.calls<self.maximum_calls and self.seconds<self.maximum_seconds
 
 
+class CudaOutOfMemory(RuntimeError):
+    pass
+
+
 class PageLamaWorker:
     """One sequential ONNX session, created on the first learned repair."""
     def __init__(self):
         self.process = None
         self.channel = None
+        self.cpu_after_oom = False
 
     def close(self):
         if self.channel is not None:
@@ -190,6 +226,18 @@ class PageLamaWorker:
             self.process = None
 
     def run(self, python, worker, device, env, directory, timeout):
+        deadline = time.monotonic() + timeout
+        if device == 'cuda':
+            if not self.cpu_after_oom:
+                try:
+                    return self._run(python, worker, device, env, directory, timeout)
+                except CudaOutOfMemory:
+                    self.cpu_after_oom = True
+            device = 'cpu-after-cuda-oom'
+            env = {**env, 'CUDA_VISIBLE_DEVICES': ''}
+        self._run(python, worker, device, env, directory, deadline - time.monotonic())
+
+    def _run(self, python, worker, device, env, directory, timeout):
         deadline = time.monotonic() + timeout
         try:
             if self.process is None:
@@ -204,7 +252,10 @@ class PageLamaWorker:
                 raise TimeoutError('LaMa deadline elapsed')
             self.channel.settimeout(remaining)
             self.channel.sendall(json.dumps(str(directory)).encode('ascii') + b'\n')
-            if self.channel.recv(1) != b'K':
+            reply = self.channel.recv(1)
+            if reply == b'M' and device == 'cuda':
+                raise CudaOutOfMemory('LaMa CUDA allocation failed')
+            if reply != b'K':
                 if (directory/'binding-error.json').exists():
                     raise BindingError('reconstruction worker rejected input binding')
                 detail = directory/'worker-error.txt'
@@ -234,6 +285,9 @@ class LocalReconstruction:
     def reconstruct(self,req,crop,inference,commit,protected,*,timeout=30):
         validate(req,crop,inference,commit,protected)
         require(req.get('model')==model_identity(self.config),'request/model configuration mismatch')
+        if self.worker is None and self.config.get('device') == 'cuda':
+            with page_backend(self.config) as backend:
+                return backend.reconstruct(req,crop,inference,commit,protected,timeout=timeout)
         # Each native session is in a killable process; no parser/model lifetime
         # survives timeout/OOM. Inputs/outputs use PNG and JSON, never pickle.
         with tempfile.TemporaryDirectory(prefix='tralens-reconstruct-') as directory:
@@ -247,11 +301,10 @@ class LocalReconstruction:
             threads = str(req['limits'].get('threads', 2))
             env={**os.environ,'OMP_NUM_THREADS':threads,'OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':threads,
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'}
-            worker_args = []
             if self.config['backend'] == 'sdxl-inpaint':
                 worker = worker.with_name('sdxl_worker.py')
             elif self.config.get('device') == 'cuda':
-                worker_args.append('cuda')
+                env['CUDA_CACHE_PATH'] = lama_cuda_env()['CUDA_CACHE_PATH']
             else:
                 env['CUDA_VISIBLE_DEVICES'] = ''
             start=time.monotonic()
@@ -263,7 +316,7 @@ class LocalReconstruction:
                     # Let diffusion use the full GPU budget before starting SDXL.
                     self.worker.close()
                 entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]), *sys.argv[3:])'
-                result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory),*worker_args],env=env,
+                result=subprocess.run([self.config['python'],'-c',entry,str(worker),str(directory)],env=env,
                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=limit,check=False)
                 if result.returncode:
                     if (directory/'binding-error.json').exists():
