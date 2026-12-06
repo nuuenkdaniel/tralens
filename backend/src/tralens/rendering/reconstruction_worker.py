@@ -151,6 +151,8 @@ def main(directory, device="cpu"):
 
 def cuda_oom(error):
     message = str(error).lower()
+    if 'bfcarena::allocaterawinternal' in message and 'smaller than requested bytes' in message:
+        return True
     return any(marker in message for marker in ('cudaerroroutofmemory', 'cuda_error_out_of_memory',
         'cuda failure 2: out of memory', 'cudnn_status_alloc_failed', 'cublas_status_alloc_failed',
         'failed to allocate memory for requested buffer'))

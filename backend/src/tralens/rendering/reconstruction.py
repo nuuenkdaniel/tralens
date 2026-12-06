@@ -127,22 +127,21 @@ def configuration(path, policy=None, *, reader_device=None):
         'commercial_or_distribution_clearance':False}
 
 
-def lama_cuda_env():
+def lama_cuda_cache():
     base = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
-    cache = base/'tralens/lama-cuda'
-    return {**os.environ, 'CUDA_CACHE_PATH': str(cache)}
+    return base/'tralens/lama-cuda'
 
 
 def prepare_reader_lama(path):
     config = configuration(path, 'lama', reader_device='cuda')
     device = 'cpu'
     if config.get('device') == 'cuda':
-        env = lama_cuda_env()
+        cache = lama_cuda_cache()
         worker = Path(__file__).with_name('reconstruction_worker.py')
         try:
-            Path(env['CUDA_CACHE_PATH']).mkdir(mode=0o700, parents=True, exist_ok=True)
+            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
             run = subprocess.run([config['python'], str(worker), config['model'], str(lama_threads(config))],
-                                 env=env, timeout=120, check=False)
+                                 env={**os.environ, 'CUDA_CACHE_PATH': str(cache)}, timeout=120, check=False)
             if run.returncode in (0, 75):
                 device = 'cuda'
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -304,7 +303,7 @@ class LocalReconstruction:
             if self.config['backend'] == 'sdxl-inpaint':
                 worker = worker.with_name('sdxl_worker.py')
             elif self.config.get('device') == 'cuda':
-                env['CUDA_CACHE_PATH'] = lama_cuda_env()['CUDA_CACHE_PATH']
+                env['CUDA_CACHE_PATH'] = str(lama_cuda_cache())
             else:
                 env['CUDA_VISIBLE_DEVICES'] = ''
             start=time.monotonic()

@@ -95,6 +95,12 @@ class Hardening(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(rec.BindingError):
                 rec.model_identity({**config, 'threads': value})
 
+    def test_lama_recognizes_both_cuda_allocation_errors(self):
+        for detail in ('Failed to allocate memory for requested buffer of size 589824',
+                       'BFCArena::AllocateRawInternal() Available memory of 0 is smaller than requested bytes of 589824'):
+            self.assertTrue(worker.cuda_oom(RuntimeError(detail)))
+        self.assertFalse(worker.cuda_oom(ValueError('LaMa worker device does not match the validated configuration')))
+
     def test_lama_oom_retries_same_request_and_stays_on_cpu_for_page(self):
         page = rec.PageLamaWorker()
         with patch.object(page, '_run', side_effect=[rec.CudaOutOfMemory(), None, None]) as run:
