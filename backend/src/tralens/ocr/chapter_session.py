@@ -27,7 +27,7 @@ class ChapterSession:
             with child:
                 fd = child.fileno()
                 self.process = subprocess.Popen(
-                    [sys.executable, '-c', entry, str(launcher), sys.executable, __file__, str(fd)],
+                    [sys.executable, '-c', entry, str(launcher), sys.executable, '-c', entry, __file__, str(fd)],
                     pass_fds=(fd,), stdin=subprocess.PIPE, start_new_session=True,
                     env={**os.environ, 'OMP_NUM_THREADS':'2', 'OPENBLAS_NUM_THREADS':'1', 'MKL_NUM_THREADS':'2',
                          'HF_HUB_OFFLINE':'1', 'TRANSFORMERS_OFFLINE':'1'})
@@ -132,9 +132,9 @@ def serve(fd):
             channel.send_bytes(reply)
 
 
-if __name__ == '__main__':
+def main(args):
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024**2, 512 * 1024**2))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    serve(int(sys.argv[1]))
+    serve(int(args[0]))
