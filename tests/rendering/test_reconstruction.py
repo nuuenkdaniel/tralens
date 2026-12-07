@@ -12,6 +12,26 @@ from . import test_automatic as fixtures
 
 
 class Contracts(unittest.TestCase):
+    def test_sdxl_worker_cache_rechecks_replaced_same_size_weights(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / 'weights'
+            file.write_bytes(b'ab')
+            before = file.stat()
+            with patch.dict(os.environ, {'TRALENS_SDXL_VERIFICATION_CACHE': str(root / 'cache')}):
+                identity = rec._sdxl_identity(root, [file])
+                rec._file_digest.cache_clear()
+                with patch.object(rec, '_file_digest', side_effect=AssertionError('reread')):
+                    self.assertEqual(rec._sdxl_identity(root, [file]), identity)
+                new = root / 'new'
+                new.write_bytes(b'cd')
+                os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+                new.replace(file)
+                self.assertNotEqual(rec._sdxl_identity(root, [file]), identity)
+
     def test_broad_box_preserves_visible_branches_and_rejects_ambiguous_ink(self):
         import cv2
         from tralens.rendering import stroke_repair

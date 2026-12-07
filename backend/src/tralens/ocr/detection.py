@@ -83,7 +83,12 @@ class OCR(GroupingMixin, ReviewMixin):
             manga_recognizer = adapter.MangaOCRAdapter(manga_model_path)
         self.manga_recognizer = manga_recognizer
         try:
-            self.ocr = create_paddle_ocr(**profile.settings())
+            from .chapter_session import ChapterPredictor, FD
+            import os
+            if FD in os.environ and device and device.startswith('gpu:'):
+                self.ocr = ChapterPredictor(profile.settings())
+            else:
+                self.ocr = create_paddle_ocr(**profile.settings())
         except Exception as error:
             raise PaddleInitializationError(self.paddle_provenance, detail=str(error)) from error
         self.paddle_provenance["initialization_status"] = "initialized"

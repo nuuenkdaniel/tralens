@@ -327,7 +327,7 @@ class App:
         with self.lock:
             return [dict(id=job['id'], status=job['status'], mode=job['options']['mode']) for job in self.jobs.values()]
 
-    def start(self, data, supplied, *, retry_of=None):
+    def start(self, data, supplied, *, retry_of=None, paddle_fd=None):
         settings = options(supplied, render_enabled=self.config.fonts is not None)
         if self.config.frontier_provider == 'disabled' and settings.get('translation_model', 'local') != 'local':
             raise RequestError('Remote GPT translation requires an owner-protected reader.', 403)
@@ -380,6 +380,8 @@ class App:
             job = dict(id=identity, directory=directory, image=image, size=size,
                 options=settings, status='running', started=time.monotonic(), error=None, done=threading.Event(),
                 source_sha256=hashlib.sha256(data).hexdigest(), retry_of=retry_of, restored=False)
+            if paddle_fd is not None:
+                job["paddle_fd"] = paddle_fd
             self._save_job(job)
             self.jobs[identity] = job
             self.started_jobs += 1
