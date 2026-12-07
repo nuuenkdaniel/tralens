@@ -57,13 +57,39 @@ def model_identity(config):
 
 
 @lru_cache(maxsize=128)
-def _file_digest(path, size, modified):
+def _file_digest(path, signature):
     """Avoid rereading unchanged multi-gigabyte weights on each page preflight."""
     digest = hashlib.sha256()
     with path.open('rb') as stream:
         for block in iter(lambda: stream.read(4 * 1024**2), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _asset_signature(path):
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _sdxl_identity(model, assets):
+    signatures = {file: _asset_signature(file) for file in assets}
+    cache = os.environ.get('TRALENS_SDXL_VERIFICATION_CACHE')
+    if cache:
+        key = revision([str(model), Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                        {str(f.relative_to(model)): sig for f, sig in signatures.items()}])
+        try:
+            saved = json.loads(Path(cache).read_bytes())
+            if (isinstance(saved, dict) and saved.get('key') == key and isinstance(saved.get('identity'), str)
+                    and len(saved['identity']) == 64 and all(c in '0123456789abcdef' for c in saved['identity'])):
+                return saved['identity']
+        except (OSError, ValueError):
+            pass
+    identity = revision({str(f.relative_to(model)): _file_digest(f, sig) for f, sig in signatures.items()})
+    require(all(_asset_signature(f) == sig for f, sig in signatures.items()), 'SDXL assets changed during verification')
+    if cache:
+        from ..storage import atomic_bytes
+        atomic_bytes(cache, json.dumps({'key': key, 'identity': identity}).encode(), replace_owned=True)
+    return identity
 
 
 def configuration(path, policy=None, *, reader_device=None):
@@ -100,8 +126,7 @@ def configuration(path, policy=None, *, reader_device=None):
             ('text_encoder','model.fp16.safetensors'), ('text_encoder_2','model.fp16.safetensors'))]
         require(all(f.is_file() for f in files), 'incomplete SDXL fp16 weights')
         assets = sorted(set(files) | set(model.rglob('*.json')) | set(model.rglob('*.txt')))
-        identity = revision({str(f.relative_to(model)): _file_digest(f, f.stat().st_size, f.stat().st_mtime_ns)
-                             for f in assets})
+        identity = _sdxl_identity(model, assets)
         return dict(backend='sdxl-inpaint', model=str(model), python=str(python), sha256=identity,
                     config_revision=revision(config))
     require(policy != 'sdxl', 'inpainting configuration does not match selection')
@@ -302,6 +327,8 @@ class LocalReconstruction:
             env={**os.environ,'OMP_NUM_THREADS':threads,'OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':threads,
                 'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'}
             if self.config['backend'] == 'sdxl-inpaint':
+                from ..ocr.chapter_session import release_gpu
+                release_gpu()
                 worker = worker.with_name('sdxl_worker.py')
             elif self.config.get('device') == 'cuda':
                 env['CUDA_CACHE_PATH'] = str(lama_cuda_cache())

@@ -27,7 +27,7 @@ def tree_bytes(root):
     return total
 
 
-def supervise(command,directory,cancel,*,seconds,storage_bytes,env=None):
+def supervise(command,directory,cancel,*,seconds,storage_bytes,env=None,pass_fds=()):
     """Kill only our new process group; completed stage artifacts remain in place."""
     from ..translation.workflow import _atomic_json
     state=directory/'worker-state.json'
@@ -38,7 +38,7 @@ def supervise(command,directory,cancel,*,seconds,storage_bytes,env=None):
         env={**(os.environ if env is None else env),'TRALENS_WORKER_TOKEN':token}
         entry='import runpy,sys; runpy.run_path(sys.argv[1])["main"](sys.argv[2:])'
         launcher=[sys.executable,'-c',entry,str(Path(__file__).with_name('process_launcher.py')),*command]
-        process=subprocess.Popen(launcher,stdin=subprocess.PIPE,stdout=log,stderr=log,env=env,start_new_session=True)
+        process=subprocess.Popen(launcher,stdin=subprocess.PIPE,stdout=log,stderr=log,env=env,start_new_session=True,pass_fds=pass_fds)
         evidence={'pid':process.pid,'process_group':process.pid,'status':'running','wall_limit_seconds':seconds,
             'storage_limit_bytes':storage_bytes,'automatic_retries':0,'token':token,
             'owner':identity(os.getpid()),'worker':identity(process.pid)}
@@ -112,8 +112,15 @@ def run(config,job,cancel):
     env={**os.environ,'TRALENS_FRONTIER_PROVIDER':config.frontier_provider,'OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'2',
         'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'}
     entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]))'
+    if config.reader_mode and config.sdxl_config:
+        env["TRALENS_SDXL_VERIFICATION_CACHE"] = str(config.root / ".sdxl-verification.json")
+    descriptors = ()
+    if 'paddle_fd' in job:
+        from ..ocr.chapter_session import FD
+        descriptors = (job['paddle_fd'],)
+        env[FD] = str(descriptors[0])
     failure=supervise([sys.executable,'-c',entry,str(Path(__file__).with_name('job_worker.py')),str(request)],
-        job['directory'],cancel,seconds=config.job_seconds,storage_bytes=config.job_storage_bytes,env=env)
+        job['directory'],cancel,seconds=config.job_seconds,storage_bytes=config.job_storage_bytes,env=env,pass_fds=descriptors)
     if failure:return failure
     result=job['directory']/'worker-result.json'
     if not result.is_file() or result.stat().st_size>16*1024*1024:raise ValueError('worker result unavailable or oversized')

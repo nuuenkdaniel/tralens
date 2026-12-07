@@ -582,12 +582,21 @@ class Library:
         return language
 
     def work(self):
+        from ..ocr.chapter_session import ChapterSession
+        session = ChapterSession()
+        try:
+            self._work(session)
+        finally:
+            session.close()
+
+    def _work(self, session):
         from ..scheduling import remote_state_path
         from ..translation.runtime import local_endpoint
         fence = remote_state_path(local_endpoint(self.app.config.endpoint))
         pause = self.app.root / "queue.paused"
         while not self.stopped.is_set():
             if pause.exists():
+                session.close()
                 self.stopped.wait(2)
                 continue
             with self.db() as db:
@@ -607,6 +616,7 @@ class Library:
                         "UPDATE pages SET status='running',job=NULL WHERE id=?", (row["id"],)
                     )
             if not row:
+                session.close()
                 self.wake.wait(2)
                 self.wake.clear()
                 continue
@@ -614,8 +624,15 @@ class Library:
                 source = working_page(row["source"], row["mime"])
                 settings = json.loads(row["options"])
                 settings["source_language"] = self.resolve_language(row["chapter"])
-                job = self.app.start(source, settings)
+                # Local translators may need the full GPU once page OCR finishes.
+                if (self.app.config.isolated_workers and self.app.config.device.startswith('gpu:')
+                        and settings.get('translation_model', 'local') != 'local'):
+                    job = self.app.start(source, settings, paddle_fd=session.open(row["chapter"]))
+                else:
+                    session.close()
+                    job = self.app.start(source, settings)
             except RequestError as exc:
+                session.close()
                 if exc.status == 507:
                     with self.db() as db:
                         db.execute("UPDATE pages SET status='queued',error=? WHERE id=? AND status='running'",
@@ -632,6 +649,7 @@ class Library:
                 self.finish(row["id"], None, str(exc))
                 continue
             except Exception as exc:
+                session.close()
                 self.finish(row["id"], None, str(exc))
                 continue
             with self.db() as db:
@@ -676,6 +694,7 @@ class Library:
                     recorded["local_model"] = self.app.config.model
                 self.finish(row["id"], final, None, reading, width, document, recorded)
             except Exception as exc:
+                session.close()
                 message = str(exc)
                 settings = json.loads(row['options'])
                 if fence.exists() and (settings.get('translation_model', 'local') == 'local' or settings['quality_reread']):
