@@ -8,6 +8,39 @@ from sklearn.cluster import DBSCAN
 from .types import Text_Box, Text_Group
 
 
+def separate_vertical_headings(groups):
+    """A wide gutter and a change of type size can divide a heading from body copy."""
+    result = []
+    for group in groups:
+        boxes = sorted(group.group, key=lambda box: -box.bbox[0])
+        if group.direction != 'vertical' or group.method != 'geometry_fallback' or len(boxes) < 3:
+            result.append(group)
+            continue
+        widths = [max(1, box.bbox[2]-box.bbox[0]) for box in boxes]
+        cuts = []
+        for index in range(1,len(boxes)):
+            a,b = widths[index-1:index+1]
+            gap = boxes[index-1].bbox[0]-boxes[index].bbox[2]
+            if gap < min(a,b) or max(a,b) < 1.3*min(a,b):
+                continue
+            # Corroborate the larger font with a second, closely spaced column.
+            large = index-1 if a>b else index
+            neighbor = large-1 if a>b else large+1
+            if not 0 <= neighbor < len(boxes):
+                continue
+            left,right = sorted((boxes[large].bbox,boxes[neighbor].bbox))
+            if (min(left[3],right[3])-max(left[1],right[1]) >= 3*widths[large]
+                    and abs(widths[neighbor]/widths[large]-1) <= .2
+                    and right[0]-left[2] <= .4*widths[large]):
+                cuts.append(index)
+        if not cuts:
+            result.append(group)
+            continue
+        for left,right in zip([0,*cuts],[*cuts,len(boxes)]):
+            result.append(Text_Group(boxes[left:right],method='separate_vertical_heading',direction='vertical'))
+    return result
+
+
 def aligned_dialogue_rows(boxes, pixels):
     """Centered print or a right-aligned quotation on uninterrupted paper."""
     if pixels is None or not 2 <= len(boxes) <= 6:

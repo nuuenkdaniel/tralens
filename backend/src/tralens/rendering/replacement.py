@@ -445,7 +445,9 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
     summary.update(learned_calls=0,learned_failures=0,learned_seconds=0.,selected_learned=0,
         limits={'learned_calls':budget.maximum_calls,'learned_seconds':budget.maximum_seconds})
     for i,row in enumerate(rows):
-        if row['status']=='automatic_composed' or 'binding' not in row or row.get('reason_code') in aggressive.HARD_REASONS:
+        painted_title = row.get('reason_code')=='painted_cover_title'
+        if (row['status']=='automatic_composed' or 'binding' not in row
+                or (row.get('reason_code') in aggressive.HARD_REASONS and not painted_title)):
             continue
         entry={'policy':POLICY,'status':'pending','prior_reason':row.get('reason_code')}
         row['removal_fallback']=entry
@@ -459,7 +461,7 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
             # Prepare the source mask without mutating any shared page layer.
             refinement=extents.get(row['unit_id'])
             bounds,own,obstacle=geometry.local(row['binding']['member_ids'],protected,margin=32,
-                maximum_side=512 if refinement else 2048,source_priority=True,
+                maximum_side=512 if refinement else 2048,source_priority=not painted_title,
                 cleanup_polygon=refinement['polygon'] if refinement else None)
             x,y,r,b=bounds;crop=original[y:b,x:r]
             n.budget_check(summary['work_pixels']+own.size<=MAX_WORK,'removal fallback work budget')
@@ -468,8 +470,11 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
             handwriting = (stroke_masks(original,bounds,geometry.raw[next(iter(ids))],own,obstacle)
                            if len(ids)==1 else None)
             from . import printed_contours
-            title = geometry.raw[next(iter(ids))].get('ocr_metadata',{}).get('colored_word') if len(ids)==1 else None
+            single = geometry.raw[next(iter(ids))].get('ocr_metadata',{}) if len(ids)==1 else {}
+            title = single.get('colored_word') or single.get('painted_title')
             title_paint = printed_contours.colored_title(crop,own,obstacle,title['hue']) if title else None
+            if painted_title:
+                n.require(title_paint is not None,'title pigment could not be separated from the cover')
             mask=extent(crop,own,obstacle)
             prefix=f'recovery-final-{i:03d}'
             from . import repeated_strokes
@@ -484,7 +489,9 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                 entry['support_evidence'] = {'policy':'outlined_handwriting'}
             elif probability is not None:
                 try:
-                    mask,entry['support_evidence']=source_support.derive(crop,own,obstacle,probability[y:b,x:r])
+                    reading = geometry.raw[next(iter(ids))].get('text','') if len(ids)==1 else ''
+                    mask,entry['support_evidence']=source_support.derive(crop,own,obstacle,probability[y:b,x:r],
+                                                                        source_text=reading)
                 except ValueError as error:
                     entry['support_failure']=str(error)
                 if all(geometry.raw[k].get('reason')=='corroborated_repeated_effect' for k in ids):
@@ -492,7 +499,6 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                     if strokes is not None:
                         mask,hollow_inference = strokes
                         entry['support_evidence'] = {'policy':'measured_hollow_effect'}
-            single = geometry.raw[next(iter(ids))].get('ocr_metadata',{}) if len(ids)==1 else {}
             if probability is not None and single.get('handwritten_aside'):
                 # Rebuild the optically verified strokes on the original page.
                 # At this stage neighboring translations may already cover
@@ -579,6 +585,7 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                     mask,inference,entry['outlined_ink']=outlined_source
                     candidate=cv2.inpaint(crop,inference.astype(np.uint8),5,cv2.INPAINT_TELEA)
                     method='outlined_ink_inpaint'
+            wide_commit = None
             if method=='classical_telea_unverified':
                 # Broad Telea masks produce conspicuous radial smears and copied
                 # glyphs. At this final fallback prefer a plain, local surface.
@@ -595,6 +602,36 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                     color=np.median(samples,axis=0).astype(np.uint8)
                     candidate=crop.copy();candidate[mask]=color
                     method='local_surface_occlusion'
+                    if (512 < max(mask.shape) <= 896 and 'support_evidence' in entry and ring.any()
+                            and np.ptp(np.percentile(cv2.cvtColor(crop,cv2.COLOR_RGB2GRAY)[ring],[15,85]))>=40):
+                        wide_commit = mask
+            elif painted_title and method=='colored_title_paper':
+                paper = np.median(candidate[mask],axis=0)
+                wide_commit = printed_contours.cover_art_under_title(crop,mask,obstacle,paper)
+                if wide_commit is not None:
+                    classical = cv2.inpaint(crop,np.uint8(mask),5,cv2.INPAINT_TELEA)
+                    candidate[wide_commit] = classical[wide_commit]
+                    entry['title_art_pixels'] = int(wide_commit.sum())
+                    method = 'colored_title_art_continuation'
+            if wide_commit is not None:
+                before_calls,before_seconds = budget.calls,budget.seconds
+                inference = (source_support.inference_context(mask,probability[y:b,x:r])[0]
+                             if probability is not None and not painted_title else mask)
+                try:
+                    tiled = rec.wide_lama(backend,source,row['binding'],bounds,crop,
+                                          inference,wide_commit,obstacle,budget)
+                except rec.BindingError:
+                    raise
+                except (OSError,RuntimeError,ValueError,TimeoutError) as error:
+                    tiled = None
+                    entry['learned_failure'] = str(error)[:1000]
+                    summary['learned_failures'] += 1
+                summary['learned_calls'] += budget.calls-before_calls
+                summary['learned_seconds'] += budget.seconds-before_seconds
+                if tiled is not None:
+                    repaired,entry['tile_revisions'] = tiled
+                    candidate[wide_commit] = repaired[wide_commit]
+                    method = 'source_supported_tiled_lama'
             # Do not adopt discarded learned cleanplates merely because their
             # bindings are valid. Visual trials showed copied/hallucinated type;
             # candidate artifacts remain available without becoming an oracle.
@@ -603,7 +640,7 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                 artwork_loss_possible=True)
             # Blocking deliberately excludes this row's freshly cleaned pixels.
             # Earlier cleanup and English remain immutable.
-            all_bounds,layout_own,blocked=geometry.local(row['binding']['member_ids'],clearance,margin=192,maximum_side=2048,source_priority=True)
+            all_bounds,layout_own,blocked=geometry.local(row['binding']['member_ids'],clearance,margin=192,maximum_side=2048,source_priority=not painted_title)
             ax,ay,ar,ab=all_bounds
             n.budget_check(summary['layout_work_pixels']+blocked.size*10<=MAX_LAYOUT_WORK,'final layout work budget')
             summary['layout_work_pixels']+=blocked.size*10
@@ -791,7 +828,7 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
             cleaned_here.update(ids)
             entry['commit_pixels']=int(mask.sum())
             summary['removed']+=1
-            summary['selected_learned']+=int(method in ('source_supported_lama', 'source_supported_sdxl'))
+            summary['selected_learned']+=int(method in ('source_supported_lama', 'source_supported_sdxl', 'source_supported_tiled_lama'))
             artifacts[prefix+'-original.png']=Image.fromarray(crop)
             artifacts[prefix+'-commit-mask.png']=Image.fromarray(mask.astype(np.uint8)*255)
             artifacts[prefix+'-cleanplate.png']=Image.fromarray(candidate)

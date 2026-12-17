@@ -93,7 +93,7 @@ def _panel_bounds(page, target, fallback):
     return tuple(round(v) for v in (np.array([left, top, end, base]) / scale))
 
 
-def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolbar=False, adjacent=False):
+def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolbar=False, adjacent=False, tight=False, magnify=False):
     """A bounded view around the original target. Neighboring lettering is context only."""
     from PIL import Image
     content = _read_image(image)
@@ -118,6 +118,8 @@ def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolb
             break
     with Image.open(BytesIO(content)) as page:
         pad = min(320, max(72, round(min(page.size)*.15)))
+        if tight:
+            pad = max(2,min(8,round(.06*min(max(xs)-min(xs),max(ys)-min(ys)))))
         if adjacent:
             pad = max(55, int(max(max(xs)-min(xs), max(ys)-min(ys)))+1)
         bounds = (max(0, int(min(xs))-pad), max(0, int(min(ys))-pad),
@@ -129,6 +131,18 @@ def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolb
             bounds = (max(0,round(min(xs)-.45*w)),max(0,round(min(ys)-1.5*h)),
                       min(page.width,round(max(xs)+.45*w)),min(page.height,round(max(ys)+.3*h)))
         view = page.crop(bounds).convert('RGB')
+        if tight and len(unit.member_ids)==1:
+            row = next(d for d in detections if d['source_id']==unit.member_ids[0])
+            if title := (row.get('ocr_metadata') or {}).get('painted_title'):
+                from ..ocr.painted_titles import isolated
+                view = isolated(view,title['paint'])
+        if magnify:
+            scale = min(2.,640/view.width,512/view.height)
+            if scale>1:
+                view = view.resize((max(1,round(view.width*scale)),max(1,round(view.height*scale))),Image.Resampling.LANCZOS)
+        elif tight and max(view.size)<192:
+            scale = min(4,192/max(view.size))
+            view = view.resize((round(view.width*scale),round(view.height*scale)),Image.Resampling.LANCZOS)
         if toolbar:
             view = view.resize((view.width*3,view.height*3),Image.Resampling.LANCZOS)
         view.thumbnail((768,768), Image.Resampling.LANCZOS)

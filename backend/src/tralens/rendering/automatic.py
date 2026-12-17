@@ -367,7 +367,7 @@ def derive_plan(rgb, detections, member_ids, *, context=None):
 
 def implementation_hash():
     return n.revision({name: n.digest(n.read_explicit(Path(__file__).parent.resolve()/name, 256*1024))
-                       for name in ('automatic.py', 'orientation.py', '../ocr/turned_print.py', 'document.py', '../ocr/printed_page.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
+                       for name in ('automatic.py', 'orientation.py', '../ocr/turned_print.py', 'document.py', '../ocr/printed_page.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/painted_titles.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
 
 
 def _report_html(report):
@@ -752,6 +752,11 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                         confirms_raw(crop_records.get(unit.unit_id),unit,proposals[unit.unit_id],rgb,raw))
                 if preserve:
                     raise AutomaticSkip(*preserve)
+                if (removal_policy=='aggressive' and confidence_settings is None and len(source_lines)==1
+                        and source_lines[0].get('reason')=='color_ink_title_extent'
+                        and source_lines[0].get('ocr_metadata',{}).get('painted_title')
+                        and binding['text']!=source_word):
+                    raise AutomaticSkip('painted_cover_title','Use only the measured pigment on the cover stock.')
             if (is_coverage and removal_policy == 'aggressive' and not binding.get('reread_selected_revision')
                     and not (preview_doc.get('settings', {}).get('profile') in ('page', 'panel', 'atlas', 'reviewed')
                         and (record.get('luna_decision') or {}).get('category') == 'translation'
@@ -1324,14 +1329,21 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             from . import outlined_sound_cleanup
             clean, text, joint_repairs = outlined_sound_cleanup.finish(rgb,clean,text,layout_union,erase_union,raw,units,
                 report['units'],source,backend,recovery_artifacts,faces.resolve,style,
-                force=visibility_policy=='always-show' and confidence_settings is None)
+                force=visibility_policy=='always-show' and confidence_settings is None,
+                preview_units=preview_doc['units'], text_mask=text_mask if reconstruction_policy == 'auto' else None)
         if joint_repairs:
             report['outlined_sound_cleanup'] = joint_repairs
             composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')
         if reconstruction_policy == 'auto':
-            from . import table_cells
-            if table_cells.place(rgb,clean,text,erase_union,layout_union,report['units'],proposals,raw,faces.resolve,
-                                 minimum=style.get('readability_floor', 10), probability=text_mask.raw if text_mask is not None else None):
+            from . import balloon_relettering, table_cells
+            table_changed = table_cells.place(rgb,clean,text,erase_union,layout_union,report['units'],proposals,raw,faces.resolve,
+                                 minimum=style.get('readability_floor', 10), probability=text_mask.raw if text_mask is not None else None)
+            balloons = balloon_relettering.place(rgb, clean, text, erase_union, layout_union,
+                                                 report['units'], preview_doc['units'], raw, faces.resolve, style,
+                                                 artifacts=recovery_artifacts)
+            if balloons:
+                report['relettered_balloons'] = balloons
+            if table_changed or balloons:
                 composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')
         alpha_union = np.asarray(text.getchannel('A')) != 0
         protected = ~(erase_union | layout_union)
@@ -1346,7 +1358,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 font_resolver=faces.resolve_display,
                 max_displays=max(0,min(visible_translations.MAX_ATTEMPTS,(MAX_ARTIFACTS-24-14*len(plans))//3)),native_erase=erase_union,
                 protect_artwork=removal_policy=='aggressive',
-                replace_all=removal_policy=='aggressive' and confidence_settings is None, cleanup_artifacts=recovery_artifacts)
+                replace_all=removal_policy=='aggressive' and confidence_settings is None, cleanup_artifacts=recovery_artifacts,
+                probability=text_mask.raw if reconstruction_policy == 'auto' and text_mask is not None else None)
             report['display_summary'] = display_summary
             report['pixel_audit_scope'] = 'native clean/text before separately audited opaque display overlays'
         except (ValueError, OSError, KeyError, TypeError) as error:
@@ -1416,10 +1429,10 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             and row.get('cleanup_method') == 'localized_whole_stroke_flat_fill' for row in report['units'])
     if removal_policy!='legacy':
         # Exact target availability survives overflow, budgets and model failures.
-        report['transcript'] = [{'unit_id':row['unit_id'],'binding':row['binding'],
+        from .document import transcript_binding
+        report['transcript'] = [{'unit_id':row['unit_id'],'binding':binding,
             'image_display':row.get('display_status',visible_translations.composed_status(row) if row['status']=='automatic_composed' else 'undisplayed')}
-            for row in report['units'] if 'binding' in row
-            and row.get('reason_code') not in ('uncorroborated_source', 'replacement_unchanged_text')]
+            for row in report['units'] if (binding := transcript_binding(row))]
         report['transcript_only'] = sum(item['image_display']=='undisplayed' for item in report['transcript'])
     report['job_revision'] = n.revision({k: v for k, v in report.items() if k not in ('job_revision', 'artifacts')})
     blobs, total, recovery_total = {}, 0, 0

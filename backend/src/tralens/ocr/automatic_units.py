@@ -149,6 +149,71 @@ def _kanji(text):
     return any("\u3400" <= c <= "\u9fff" or "\U00020000" <= c <= "\U0002fa1f" for c in text)
 
 
+def aligned_ruby_fragments(possibilities, by_id, glyphs):
+    """Identify pieces of one tiny vertical gloss using a neighboring kana glyph."""
+    by_parent = {}
+    for child, parents in possibilities.items():
+        if len(parents)!=1 or parents[0] in possibilities:
+            continue
+        parent = parents[0]
+        raw, box, _ = by_id[child]
+        if (not 0 < len(raw.text.strip()) <= 2 or not _kanji(by_id[parent][0].text)
+                or GroupingMixin._manga_direction(by_id[parent][1])!='vertical'
+                or not (0 < glyphs[child].scale <= .5*glyphs[parent].scale)
+                or not (_kana(raw.text) or raw.confidence < .65)):
+            continue
+        by_parent.setdefault(parent,[]).append(box)
+    paired = set()
+    for siblings in by_parent.values():
+        siblings.sort(key=lambda box:box.bbox[1])
+        for a,b in zip(siblings,siblings[1:]):
+            l,t,r,bt = a.bbox
+            x,y,rr,bb = b.bbox
+            small = min(r-l,rr-x)
+            if (small>0 and (_kana(a.text) or _kana(b.text))
+                    and abs(x-l)+abs(rr-r)<=.7*small
+                    and 0<=y-bt<=1.1*small and max(bt-t,bb-y)<=3*small):
+                paired.update((a.box_id,b.box_id))
+    return paired
+
+
+def join_split_ideographs(groups, excluded):
+    """Keep small horizontal Han compounds together when OCR boxed each glyph."""
+    result = list(groups)
+    singles = [g for g in groups if len(g.group)==1 and g.group[0].box_id not in excluded
+               and re.fullmatch('[一-鿿]',g.group[0].text)]
+    visited = set()
+    for first in sorted(singles, key=lambda g:g.group[0].bbox[0]):
+        if first in visited:
+            continue
+        run = [first]
+        while True:
+            last = run[-1].group[0]
+            x,y,r,b = last.bbox
+            matches = []
+            for other in singles:
+                if other in visited:
+                    continue
+                box = other.group[0]
+                l,t,u,v = box.bbox
+                h = max(b-y,v-t)
+                if (last.text != box.text and min(b-y,v-t) > .55*h
+                        and .5*h < min(r-x,u-l) and max(r-x,u-l) < 1.6*h
+                        and -.52*h < l-r < .33*h and abs(t+v-y-b) < .9*h
+                        and l+u-x-r > h):
+                    matches.append(other)
+            if len(matches)!=1:
+                break
+            run.extend(matches)
+        visited.update(run)
+        if 2 <= len(run) <= 4:
+            result[result.index(first)] = Text_Group([g.group[0] for g in run],
+                method='horizontal_ideographs',direction='horizontal')
+            for group in run[1:]:
+                result.remove(group)
+    return result
+
+
 def join_reread_columns(groups, by_id):
     """Two locally reread vertical columns whose original OCR split off a digit."""
     result = list(groups)
@@ -216,6 +281,10 @@ def join_shared_balloon(groups, pixels, detections, excluded):
     candidates = [g for g in groups if g.direction=='vertical' and (2<=len(g.group)<=6 or
                   suffix(g) or genitive(g) or lead_in(g) or (len(g.group)==1 and dependent(g)))
                   and all(b.box_id not in excluded for b in g.group)]
+    original_candidates = set(candidates)
+    candidates.extend(g for g in groups if g not in original_candidates and g.direction=='vertical'
+                      and g.method=='geometry_fallback' and len(g.group)==1
+                      and g.group[0].box_id not in excluded and 2<=len(g.group[0].text)<=12)
     if len(candidates) < 2 or pixels.shape[0]*pixels.shape[1]>8_000_000:
         return groups
     # Find a staggered pair before doing any pixel work. Inspect only its local
@@ -232,6 +301,19 @@ def join_shared_balloon(groups, pixels, detections, excluded):
             lhs = max(b.bbox[2] for b in left.group)
             rhs = min(b.bbox[0] for b in right.group)
             stagger = abs(right.group[0].bbox[1]-left.group[0].bbox[1])
+            # Rotated OCR polygons can overlap slightly even on separate, regularly
+            # spaced columns. A trailing adjective or connective needs the next column.
+            centers = [(box.bbox[0]+box.bbox[2])/2 for box in boxes]
+            pitch = [-delta for delta in np.diff(centers)]
+            aligned = (len(right.group)>=2 and len(left.group)==1 and len(boxes)<=6
+                    and right.method==left.method=='geometry_fallback'
+                    and re.search(r'[ぁ-ゖ一-鿿](?:な|の|て|で|を|に)$', right.group[-1].text)
+                    and .48*scale < min(pitch) <= max(pitch) < 1.6*scale
+                    and max(pitch)<1.40*min(pitch) and max(widths)<1.5*scale
+                    and max(v.bbox[1] for v in boxes)-min(v.bbox[1] for v in boxes)<.48*scale
+                    and all(v.bbox[3]-v.bbox[1]>1.7*scale for v in boxes))
+            if not aligned and (right not in original_candidates or left not in original_candidates):
+                continue
             attached = (suffix(left) and len(right.group)>=2 and -scale*.45<rhs-lhs<scale*.7
                         and stagger<scale*.5 and re.search(r'[一-鿿]{2,}$',min(right.group,key=lambda v:v.bbox[0]).text))
             modifier = (genitive(right) and len(left.group)>=2 and re.match(r'[一-鿿々]{2,}',left.group[0].text)
@@ -272,10 +354,10 @@ def join_shared_balloon(groups, pixels, detections, excluded):
                          and abs(last.bbox[1]-left.group[0].bbox[1])<.5*scale)
             if (lead_in(right) or lead_in(left)) and not (prefix or clause or request):
                 continue
-            attached = attached or modifier or prefix or explanation or clause or request or time_clause
+            attached = attached or aligned or modifier or prefix or explanation or clause or request or time_clause
             if (genitive(right) or genitive(left)) and not modifier:
                 continue
-            if not (clause or request) and any(len(g.group)==1 and dependent(g) and not (lead_in(g) or suffix(g) or genitive(g))
+            if not (aligned or clause or request) and any(len(g.group)==1 and dependent(g) and not (lead_in(g) or suffix(g) or genitive(g))
                                   for g in (right,left)):
                 continue
             if suffix(right) or (not attached and (suffix(left) or not
@@ -426,11 +508,11 @@ def join_horizontal_continuations(groups, pixels, detections, regions, by_id, ex
         obligation = last.text.rstrip().endswith(('ないと','なくては','なければ'))
         object_phrase = last.text.rstrip().endswith('を')
         short_topic = len(upper.group) == 1 and re.fullmatch(r'[ぁ-ゖァ-ヺー一-鿿]{1,10}は',last.text.strip())
-        quoted_cause = (upper.group[0].text.startswith(('「','『')) and last.text.endswith(('ので','ため','から'))
+        quoted_clause = (upper.group[0].text.startswith(('「','『')) and last.text.endswith(('ので','ため','から','の','しても','していても'))
                         and not any('」' in row.text or '』' in row.text for row in upper.group))
         presented = re.search(r'([一-鿿々])があれば[!！]$',last.text)
         modifier = len(upper.group)>=2 and re.search(r'[一-鿿々]{2,}な$',last.text)
-        if upper.direction != 'horizontal' or last.confidence < .90 or not (obligation or object_phrase or short_topic or presented or modifier or quoted_cause or last.box_id in clause_parents):
+        if upper.direction != 'horizontal' or last.confidence < .90 or not (obligation or object_phrase or short_topic or presented or modifier or quoted_clause or last.box_id in clause_parents):
             continue
         x,y,r,b = last.bbox
         topic_owner = regions.get(by_id[last.box_id][2], (None,))[0] if short_topic else None
@@ -446,10 +528,11 @@ def join_horizontal_continuations(groups, pixels, detections, regions, by_id, ex
             bound_noun = (modifier and len(lower.group)>=2 and re.match(r'[ァ-ヺー一-鿿々]{2,}',first.text)
                           and all(abs(v.bbox[0]-x)<.35*(b-y) and .8*(b-y)<=v.bbox[3]-v.bbox[1]<=1.2*(b-y)
                                   for v in upper.group+lower.group))
-            quoted_tail = (quoted_cause and lower.group[-1].text.endswith('」' if upper.group[0].text.startswith('「') else '』')
+            quoted_tail = (quoted_clause and lower.group[-1].text.endswith('」' if upper.group[0].text.startswith('「') else '』')
                            and all(not any(mark in v.text for mark in '「『') for v in lower.group)
-                           and all(abs(v.bbox[0]-x)<.62*(b-y) and .78*(b-y)<=v.bbox[3]-v.bbox[1]<=1.32*(b-y)
-                                   for v in upper.group+lower.group))
+                           and all(.78*(b-y)<=v.bbox[3]-v.bbox[1]<=1.32*(b-y) for v in upper.group+lower.group)
+                           and (all(abs(v.bbox[0]-x)<.62*(b-y) for v in upper.group+lower.group)
+                                or all(abs(v.bbox[2]-r)<.62*(b-y) for v in upper.group+lower.group)))
             introduction = (presented and re.search(presented[1]+r'です[!！。]*$',first.text)
                             and len(upper.group)==len(lower.group)==1)
             if (lower is upper or lower.direction != 'horizontal' or first.confidence < .90
@@ -506,6 +589,68 @@ def horizontal_rule_between(first, second, pixels):
     return False
 
 
+def small_leading_reading(child, parent, ink, main_ink, *, several_columns):
+    """A tiny uncertain gloss can sit beside only the leading kanji of clear dialogue."""
+    if not (child.status=='review' and parent.status=='accepted' and parent.confidence>=.90
+            and re.match(r'^[一-鿿][ぁ-ヺ]',parent.text)):
+        return False
+    if not (re.fullmatch(r'(?=[ぁ-ヺ0-9]*[ぁ-ヺ])[ぁ-ヺ0-9]{1,4}',child.text)
+            or several_columns and re.fullmatch(r'[0-9]',child.text)):
+        return False
+    l,t,r,b = main_ink.bounds
+    x,y,right,base = ink.bounds
+    if not (r>l and b>t and main_ink.flow=='vertical' and ink.flow in ('unknown','vertical')
+            and ink.component_count>=2 and 0<ink.scale<=.60*main_ink.scale):
+        return False
+    pitch = (b-t)/len(parent.text)
+    return (r-(r-l)*.4 <= x < r+pitch*.65 and right-x<=pitch*.75
+            and t-pitch*.2 <= y <= t+pitch*.45 and base<=t+pitch*1.4)
+
+
+def continuation_of_slanted_line(child, boxes):
+    """A short horizontal OCR fragment may continue a tilted baseline from the left."""
+    if not re.fullmatch(r'[ァ-ヺー]{2,8}',child.text):
+        return None
+    center = np.mean(child.poly,axis=0)
+    x,t,r,b = child.bbox
+    matches = []
+    for box in boxes:
+        if (box.box_id==child.box_id or len(box.poly)!=4 or box.confidence<.85
+                or not _kanji(box.text) or len(box.text)<2):
+            continue
+        axis = box.poly[1]-box.poly[0]
+        width = np.linalg.norm(axis)
+        height = np.linalg.norm(box.poly[3]-box.poly[0])
+        if width<2.2*height or height<=0 or not .34*height<b-t<1.2*height:
+            continue
+        axis = axis/width
+        if axis[0]<.92 or not .10<=abs(axis[1])<=.38:
+            continue
+        offset = center-np.mean(box.poly,axis=0)
+        along = offset@axis-width/2
+        cross = abs(offset@np.array([-axis[1],axis[0]]))
+        if .1*(r-x)<along<.5*(r-x)+.33*height and cross<.22*height:
+            matches.append(box.box_id)
+    return matches[0] if len(matches)==1 else None
+
+
+def same_pitch_slanted_columns(child, parent):
+    """Parallel handwritten words at the same character pitch are unlikely to be ruby."""
+    if (not 2<=len(child.text)<=6 or not 3<=len(parent.text)<=12
+            or not _kana(child.text) or not _kanji(parent.text) or not re.search(r"[ぁ-ゖァ-ヺ]",parent.text)
+            or len(child.poly)!=4 or len(parent.poly)!=4):
+        return False
+    def dimensions(box):
+        top,side = box.poly[1]-box.poly[0], box.poly[3]-box.poly[0]
+        height,width = np.linalg.norm(side),np.linalg.norm(top)
+        if height<=1.4*width or width<1 or side[1]<=0:
+            return None
+        return (math.degrees(math.atan2(side[0],side[1])),height/len(box.text),width)
+    a,b = dimensions(child),dimensions(parent)
+    return bool(a and b and 9<=abs(a[0])<=32 and abs(a[0]-b[0])<=9
+                and .83<=a[1]/b[1]<=1.20 and .65<=a[2]/b[2]<=1.2)
+
+
 def upright_clause_beside_slanted_type(child, parent):
     # Small upright dialogue can abut much larger hand lettering on a slant.
     # A kana-only parent and two different baselines give no support for ruby.
@@ -542,6 +687,27 @@ def _annotation_geometry(child, parent):
         side = (a[1]+a[3])/2 <= b[1]+.4*minor_parent
     return (.15 <= minor_child/minor_parent <= .65 and -.65*minor_parent <= gap <= .8*minor_parent
             and extent_child <= 1.1*extent_parent and overlap/extent_child >= .8 and contained and side)
+
+
+def latin_heading_over_title(child, parent, boxes):
+    """A Latin heading over two display rows can resemble a Japanese phonetic gloss."""
+    if (not re.fullmatch('[A-Za-z]{3,16}',child.text) or child.confidence<.94
+            or GroupingMixin._manga_direction(parent)!='horizontal'):
+        return False
+    x,y,r,b = child.bbox
+    l,t,right,base = parent.bbox
+    h = base-t
+    if not (l < (x+r)/2 < right and y<t and .25*h<b-y<=.70*h and t-.35*h<b<t+.35*h):
+        return False
+    if child.text.upper()=='AKA' and _kanji(parent.text):
+        return True
+    if not re.fullmatch('[ァ-ヺー]{3,}',parent.text) or r-x < .45*(right-l):
+        return False
+    return any(row is not parent and row is not child and
+               re.fullmatch('[ァ-ヺー]{2,}',row.text) and
+               abs((l+right)/2-(row.bbox[0]+row.bbox[2])/2)<.5*(right-l) and
+               base-.50*h<row.bbox[1]<base+.8*h and row.bbox[3]>base+.35*h
+               and row.bbox[3]-row.bbox[1]>.50*h for row in boxes)
 
 
 def heading_above_slanted_rows(child, parent, boxes):
@@ -813,6 +979,50 @@ def _regroup_companions(groups, regions, by_id, glyphs, ink, annotations, detect
     return groups,tuple(accepted),tuple(rejected[key] for key in sorted(rejected,key=lambda ids:tuple(map(_key,ids))))
 
 
+def join_ordinal_prefixes(groups):
+    """Keep a separately detected ordinal prefix with the numbered heading it introduces."""
+    groups = list(groups)
+    for prefix in list(groups):
+        if len(prefix.group) != 1 or prefix.group[0].text.strip() != '第':
+            continue
+        lead = prefix.group[0]
+        x,y,r,b = lead.bbox
+        height = max(1,b-y)
+        matches = []
+        for group in groups:
+            first = group.group[0]
+            if group.direction == 'vertical' or not re.match(
+                    r'^\s*[0-9０-９一二三四五六七八九十百千零〇]+\s*[話话章回巻卷集部篇節节]', first.text):
+                continue
+            l,t,_,bottom = first.bbox
+            if (x<l and -.25*height <= l-r <= .4*height
+                    and .7*height <= bottom-t <= 1.4*height
+                    and min(b,bottom)-max(y,t) >= .75*height):
+                matches.append(group)
+        if len(matches)==1:
+            group = matches[0]
+            groups[groups.index(group)] = Text_Group([lead,*group.group],method='numbered_heading',direction='horizontal')
+            groups.remove(prefix)
+    return groups
+
+
+def staggered_display_lines(first, second, page_width):
+    """Large diagonal effects can overlap in page coordinates while occupying different baselines."""
+    if any(len(box.poly) != 4 for box in (first, second)):
+        return False
+    axes = [box.poly[1] - box.poly[0] for box in (first, second)]
+    widths = [np.linalg.norm(axis) for axis in axes]
+    heights = [np.linalg.norm(box.poly[3] - box.poly[0]) for box in (first, second)]
+    if min(heights) < max(24, page_width * .06) or min(widths) < 1.4 * max(heights):
+        return False
+    axis, other = [vector / width for vector, width in zip(axes, widths)]
+    if not .12 <= abs(axis[1]) <= .65 or axis @ other < .97:
+        return False
+    normal = np.array([-axis[1], axis[0]])
+    offset = second.poly.mean(axis=0) - first.poly.mean(axis=0)
+    return abs(offset @ axis) > .70 * max(widths) and abs(offset @ normal) > .60 * min(heights)
+
+
 def group_slanted_caption_rows(groups):
     """Compare slanted baselines in the lettering's own frame before joining rows."""
     rows = {}
@@ -980,10 +1190,11 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     beats = {raw.source_id:raw.text for raw, _ in ordered if policy == POLICY
              and raw.reason == 'frontier_discovery' and re.fullmatch(r'[ァ-ヺぁ-ゖ]', raw.text)}
     frequencies = Counter(beats.values())
-    separate_rows = (literal_rows | {raw.source_id for raw,_ in ordered if policy==POLICY and raw.reason in ('confirmed_tab_label','confirmed_checkbox_item')}
+    separate_rows = (literal_rows | {raw.source_id for raw,_ in ordered if policy==POLICY and raw.reason in ('confirmed_tab_label','confirmed_checkbox_item','color_ink_title_extent')}
                      | {i for i, text in beats.items() if frequencies[text] >= 4}
                      | {raw.source_id for raw,_ in ordered if raw.reason in ('confirmed_trailing_kana','confirmed_handwritten_line','corroborated_repeated_effect','corroborated_printed_twin','corroborated_mask_line','corroborated_native_line')})
     independent_rows = credit_rows | separate_rows
+    slanted_pairs = []
     for child, child_box in ordered:
         options, rejected_options, evidence_rows = [], [], []
         for parent, parent_box in ordered:
@@ -991,10 +1202,22 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                 continue
             if child.source_id == parent.source_id or not _annotation_geometry(child_box, parent_box):
                 continue
+            if (policy==POLICY and source_language=='ja' and same_pitch_slanted_columns(child_box,parent_box)):
+                if not foreground_for(child.source_id,parent.source_id).boundary_between(child_box,parent_box,
+                        first_glyphs=glyphs[child.source_id],second_glyphs=glyphs[parent.source_id])['blocked']:
+                    slanted_pairs.append((child.source_id,parent.source_id))
+                continue
             if policy==POLICY and upright_clause_beside_slanted_type(child_box,parent_box):
                 continue
             ci, pi = by_id[child.source_id][2], by_id[parent.source_id][2]
             child_glyphs, parent_glyphs = glyphs[child.source_id], glyphs[parent.source_id]
+            # A full-width mixed-script sentence above a larger line is body
+            # lettering. Compare ink extents, which exclude slanted OCR padding.
+            if (policy==POLICY and source_language=='ja' and child_glyphs.flow==parent_glyphs.flow=='horizontal'
+                    and child.confidence>=.85 and len(child.text)>=7 and child_glyphs.scale>=.5*parent_glyphs.scale
+                    and sum(_kanji(c) for c in child.text)>=2 and re.search('[ぁ-ゖ]',child.text)
+                    and sum(abs(child_glyphs.bounds[i]-parent_glyphs.bounds[i]) for i in (0,2))<parent_glyphs.scale):
+                continue
             boundary = foreground_for(child.source_id,parent.source_id).boundary_between(child_box,parent_box,
                 first_glyphs=child_glyphs,second_glyphs=parent_glyphs)
             rejects = []
@@ -1022,6 +1245,16 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                     and len(wording) >= 4 and _kana(wording) and _kana(parent.text)
                     and not _kanji(parent.text) and child.confidence >= .70 and parent.confidence >= .70):
                 rejects.append('punctuated_horizontal_heading')
+            if (policy==POLICY and source_language=='ja' and direction=='vertical'
+                    and GroupingMixin._manga_direction(child_box)=='vertical'
+                    and child_glyphs.flow in ('unknown','vertical') and child_glyphs.scale>=.30*parent_glyphs.scale):
+                # Printed clauses beside an emphatic vertical line can look like ruby.
+                # A trailing question/pause or an unambiguous conjunction is separate wording.
+                question = re.fullmatch(r'[ぁ-ゖ]{0,4}(?:すか|かな|のか|だよ|だね|です|ます)(?:[?!…。]+|\.{2,})',wording)
+                conjunction = re.fullmatch(r'そして|それで(?:も)?|それから|しかし|しかも|けれど(?:も)?',wording)
+                if (question and child.confidence>=.60 or conjunction and child.confidence>=.90
+                        and not parent.text.endswith(wording[-2:])):
+                    rejects.append('separately_printed_vertical_clause')
             row = {"parent_id": parent.source_id, "child_glyphs": asdict(child_glyphs),
                 "parent_glyphs": asdict(parent_glyphs), "boundary": boundary, "rejected_reasons": tuple(rejects)}
             child_reading = unicodedata.normalize("NFKC",child.text).strip()
@@ -1054,6 +1287,7 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
             relationship_reasons[child.source_id] = rejection_reasons
     # Nested/dual roles cannot make an annotation parent disappear from mains.
     parent_roles = {i for options in possibilities.values() for i in options}
+    ruby_fragments = aligned_ruby_fragments(possibilities,by_id,glyphs) if source_language=='ja' and policy==POLICY else set()
     annotations, relationships = {}, list(rejected_relationships)
     for child_id, options in possibilities.items():
         raw, _, ci = by_id[child_id]
@@ -1079,7 +1313,9 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                 reasons.append("original_glyph_support_inconclusive")
             if single_support:
                 reasons.append("original_single_leading_glyph_position_and_containment")
-            if wording_support or image_support or single_support:
+            if child_id in ruby_fragments:
+                reasons.append('aligned_original_ruby_fragments')
+            if wording_support or image_support or single_support or child_id in ruby_fragments:
                 parent_id = options[0]
                 annotations[child_id] = parent_id
                 reasons.append("tentative_not_reviewed_furigana")
@@ -1110,12 +1346,25 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                 if note.get('heading') and note.get('body_id') in by_id:
                     headings[raw.source_id]=note['body_id']
         for child,parent in list(annotations.items()):
-            if heading_above_slanted_rows(by_id[child][1],by_id[parent][1],boxes):
+            header,body = by_id[child][1],by_id[parent][1]
+            latin_heading = source_language=='ja' and latin_heading_over_title(header,body,boxes)
+            if latin_heading or heading_above_slanted_rows(header,body,boxes):
                 headings[child]=annotations.pop(child)
                 relationships=[RelationshipProposal(child,None,(parent,),'rejected_annotation_candidate',
-                    ('intervening_printed_rows',),'separate_baselines',r.image_evidence)
+                    ('latin_display_heading' if latin_heading else 'intervening_printed_rows',),'separate_baselines',r.image_evidence)
                     if r.source_id==child and r.parent_id==parent else r for r in relationships]
-    mains = [pair for pair in ordered if pair[0].source_id not in annotations and pair[0].source_id not in headings]
+    inline_tails = {}
+    if policy==POLICY and source_language=='ja':
+        for child,parent in list(annotations.items()):
+            tail = by_id[child][0]
+            anchor = continuation_of_slanted_line(by_id[child][1],boxes) if tail.reason=='frontier_discovery' else None
+            if anchor is not None and anchor not in annotations and anchor!=parent:
+                inline_tails[child]=anchor
+                del annotations[child]
+                relationships=[RelationshipProposal(child,None,(parent,),'rejected_annotation_candidate',
+                    ('continues_adjacent_slanted_baseline',),'separate_baselines',r.image_evidence)
+                    if r.source_id==child and r.parent_id==parent else r for r in relationships]
+    mains = [pair for pair in ordered if pair[0].source_id not in annotations and pair[0].source_id not in headings and pair[0].source_id not in inline_tails]
     main_regions = {i: regions[by_id[raw.source_id][2]] for i, (raw, _) in enumerate(mains)
                     if by_id[raw.source_id][2] in regions}
     rejected_merges = {}
@@ -1226,6 +1475,7 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
         excluded=set(annotations) | set(annotations.values()) | set(relationship_reasons) | set(dark_runs)
         groups=table_rows.split(groups,bgr,excluded,confirmed={d.source_id for d in detections if d.reason in ('confirmed_printed_cell','confirmed_tab_label')})
         groups=join_reread_columns(groups,by_id)
+        groups=join_split_ideographs(groups,excluded)
         marked = {d.source_id for d in detections if 'printed_onset' in d.metadata_json}
         if marked:
             groups=join_stuttered_onsets(groups,bgr,excluded,marked)
@@ -1253,6 +1503,15 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                 groups.insert(position,Text_Group([by_id[i][1] for i in ids],
                                          method='curved_repeat' if curved else 'corroborated_mask_lines' if masked else 'corroborated_handwritten_columns',
                                          direction='horizontal' if curved or (masked and masked.get('direction')=='horizontal') else 'vertical'))
+    if slanted_pairs:
+        counts = Counter(i for pair in slanted_pairs for i in pair)
+        singles = {g.group[0].box_id:g for g in groups if len(g.group)==1}
+        for right,left in slanted_pairs:
+            if counts[right]==counts[left]==1 and right in singles and left in singles:
+                first,second = singles[right],singles[left]
+                groups[groups.index(first)] = Text_Group(first.group+second.group,
+                    method='parallel_handwritten_columns',direction='vertical')
+                groups.remove(second)
     # A newly discovered effect beside an already lettered logo needs its own erase region.
     independent = []
     if source_language == "zh":
@@ -1277,6 +1536,8 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     if source_language == 'zh':
         groups = join_printed_paragraphs(groups,ink.gray)
     if source_language == 'ko':
+        from .grouping import separate_vertical_headings
+        groups = separate_vertical_headings(groups)
         for raw,box in ordered:
             if 'spaced_hanja' not in raw.metadata_json:
                 continue
@@ -1307,6 +1568,9 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
         if len(group.group) == 2:
             first, second = sorted(group.group, key=lambda box: box.bbox[0])
             originals = [by_id[box.box_id][0] for box in (first, second)]
+            if group.method == 'geometry_fallback' and staggered_display_lines(first, second, image.width):
+                independent.extend(Text_Group([box], method='singleton', direction='horizontal') for box in group.group)
+                continue
             if (first.bbox[2] <= second.bbox[0]
                     and any(raw.reason == 'frontier_discovery' for raw in originals)
                     and any(raw.status == 'accepted' and raw.text.isascii() and raw.text.isalpha()
@@ -1318,6 +1582,8 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     for child,parent in headings.items():
         position=next((i for i,g in enumerate(independent) if any(b.box_id==parent for b in g.group)),len(independent))
         independent.insert(position,Text_Group([by_id[child][1]],method='singleton',direction='horizontal'))
+    if source_language in ('ja','zh'):
+        independent = join_ordinal_prefixes(independent)
     proposals = []
     for group in independent:
         main_ids = tuple(box.box_id for box in group.group)
@@ -1328,6 +1594,11 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
             if any(row['parent_id'] == title and 'punctuated_horizontal_heading' in row['rejected_reasons']
                    for row in relation_evidence[heading]):
                 main_ids = (heading, title)
+        for tail,anchor in inline_tails.items():
+            if anchor in main_ids:
+                ordered_ids = list(main_ids)
+                ordered_ids.insert(ordered_ids.index(anchor)+1,tail)
+                main_ids=tuple(ordered_ids)
         attached = tuple(sorted((child for child, parent in annotations.items() if parent in main_ids), key=_key))
         members = main_ids + attached
         parents = tuple((child, annotations[child]) for child in attached)
@@ -1366,14 +1637,34 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
         if not safe:
             structural.append("crop_isolation_unresolved")
         words = ["wording_not_human_checked"]
+        if (source_language=='ja' and len(attached)==1 and group.direction=='vertical'
+                and all(by_id[i][0].status=='accepted' and by_id[i][0].confidence>=.9 for i in main_ids)):
+            child = attached[0]
+            parent = annotations[child]
+            if (possibilities[child]==(parent,) and small_leading_reading(
+                    by_id[child][0],by_id[parent][0],glyphs[child],glyphs[parent],
+                    several_columns=len(main_ids)>=2)):
+                words.append('small_reading_at_leading_kanji')
         if (attached and len(main_ids)>=2 and group.direction=='vertical'
-                and all(by_id[i][0].status=='accepted' and by_id[i][0].confidence>=.95 for i in main_ids)):
+                and all(by_id[i][0].confidence>=.90 and by_id[i][0].status=='accepted'
+                    or (len(main_ids)>=3 and i in {annotations[child] for child in attached}
+                        and by_id[i][0].confidence>=.80 and safe and re.search('[A-Za-z]',by_id[i][0].text))
+                    for i in main_ids)
+                and sum(by_id[i][0].confidence for i in main_ids)>=.95*len(main_ids)):
             supported = {r.source_id for r in relationships if r.relationship=='tentative_furigana'
                 and r.possible_parent_ids==(r.parent_id,) and r.parent_id in main_ids
-                and 'kana_and_main_kanji_corroboration' in r.reasons
-                and 'original_small_glyph_scale_and_side_placement' in r.reasons}
-            if set(attached)<=supported:
+                and (('kana_and_main_kanji_corroboration' in r.reasons
+                      and 'original_small_glyph_scale_and_side_placement' in r.reasons)
+                     or 'aligned_original_ruby_fragments' in r.reasons)}
+            # The five measured components of ※ are the diagonal cross and its
+            # four dots. It belongs to the nearby printed line as a reference.
+            markers = {i for i in attached if by_id[i][0].text=='※' and by_id[i][0].confidence>=.75
+                       and glyphs[i].component_count==5 and 0<glyphs[i].scale<.5*glyphs[annotations[i]].scale
+                       and possibilities[i]==(annotations[i],)}
+            if set(attached)<=supported|markers:
                 words.append('main_columns_with_corroborated_side_reading')
+                if markers:
+                    words.append('printed_reference_mark')
         if any(not by_id[i][0].text.strip() for i in main_ids):
             words.append("blank_main_reading")
         if any(by_id[i][0].status != "accepted" for i in main_ids):

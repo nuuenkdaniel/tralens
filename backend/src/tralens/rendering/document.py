@@ -56,6 +56,16 @@ def navigation_rail(paper, top, bottom):
     return left, right, tuple(map(int, color))
 
 
+def transcript_binding(row):
+    """Include forced English in every reader transcript once it appears on the page."""
+    reason = row.get('reason_code')
+    if reason == 'replacement_unchanged_text':
+        return None
+    if reason == 'uncorroborated_source' and (row.get('display_fallback') or {}).get('status') != 'displayed':
+        return None
+    return row.get('binding')
+
+
 def reader_document(source, raw, rows, font_data, coverage, minimum):
     if not any(row.get("display_status") == "undisplayed" for row in rows):
         return None
@@ -63,8 +73,8 @@ def reader_document(source, raw, rows, font_data, coverage, minimum):
     detections = {item["source_id"]: item for item in raw}
     items = []
     for row in rows:
-        binding = row.get("binding")
-        if not binding or row.get("reason_code") in ("uncorroborated_source", "replacement_unchanged_text"):
+        binding = transcript_binding(row)
+        if not binding:
             continue
         parts = []
         for identity in binding["member_ids"]:

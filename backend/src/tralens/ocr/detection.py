@@ -240,6 +240,10 @@ class OCR(GroupingMixin, ReviewMixin):
             self.review_boxes(text_boxes, image, media_type=media)
             if propose_units and identity.get("profile") == "v6_medium" and getattr(self,"source_language","ja") == "ja":
                 self._short_reading_alternates(image,text_boxes)
+                if media == MediaType.MANGA and image is not None:
+                    from .painted_titles import recover
+                    pipeline = getattr(getattr(self,'ocr',None),'paddlex_pipeline',None)
+                    recover(image,text_boxes,getattr(pipeline,'text_rec_model',None))
             grouping = (self._group_boxes_manga if media == MediaType.MANGA
                         else self._group_boxes_proximity)
             images_text_groups.append(grouping(text_boxes))

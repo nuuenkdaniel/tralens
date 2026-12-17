@@ -24,6 +24,24 @@ def box(source_id, bounds, text="字", score=.3):
 
 
 class AutomaticUnitTests(unittest.TestCase):
+    def test_compound_glyphs_stay_in_one_row_and_repeated_beats_stay_separate(self):
+        from tralens.ocr.types import Text_Group
+        from tralens.ocr.automatic_units import join_split_ideographs
+
+        def glyph(i, x, y, text):
+            return Text_Group([Text_Box(i,.96,[(x,y),(x+25,y),(x+25,y+25),(x,y+25)],text)])
+
+        row = [glyph(i,i*26,i*3,c) for i,c in enumerate('図書館')]
+        other = glyph(3,50,40,'年')
+        result = join_split_ideographs([row[1],other,row[2],row[0]],set())
+        self.assertEqual(len(result),2)
+        self.assertIn(other,result)
+        self.assertEqual([v.text for v in result[-1].group],list('図書館'))
+        self.assertEqual(join_split_ideographs(row,{1}),row)
+        for text in ('人人','一二三四五'):
+            line = [glyph(i,i*26,0,c) for i,c in enumerate(text)]
+            self.assertEqual(join_split_ideographs(line,set()),line)
+
     def test_negative_request_shares_a_balloon_with_its_object(self):
         import numpy as np
         from tralens.ocr.types import Text_Group

@@ -22,6 +22,7 @@ The image includes Debian packages from the official Python base image and from 
 | SentencePiece 0.2.1 and Tokenizers 0.21.4 | Apache-2.0. [SentencePiece](https://github.com/google/sentencepiece/tree/v0.2.1) · [Tokenizers](https://github.com/huggingface/tokenizers/tree/v0.21.4) |
 | DejaVu Sans | The container uses Debian's unmodified `fonts-dejavu-core` package. The package includes Bitstream Vera and Arev license texts. [Debian package and source](https://packages.debian.org/bookworm/fonts-dejavu-core) |
 | Comic Neue | Shouts and handwriting use Debian’s packaged faces. The package includes the SIL Open Font License 1.1 text. |
+| Pyphen 0.17.2 | English lettering uses the bundled US English hyphenation patterns. The distribution includes the software licenses and the dictionary notice in `dictionaries/README_hyph_en_US.txt`. |
 | Fugashi, jaconv, and UniDic Lite | The Japanese reader uses the packaged tokenizer, kana converter, and dictionary for word readings. Their license files are included with the installed Python distributions. |
 
 Optional native Android builds pull Capacitor and Android dependencies separately. Their pinned npm versions are in `frontend/android/package-lock.json`. The beta container does not include Android build tools or APKs.

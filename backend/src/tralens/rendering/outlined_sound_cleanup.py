@@ -10,10 +10,8 @@ from ..ocr import crop_readings, outlined_sounds, sound_readings
 from . import reconstruction as rec
 
 
-def joint_mask(rgb, owned, protected, zone, *, extend=False):
-    x, y, right, bottom = zone
-    roi = np.s_[y:bottom, x:right]
-    pixels, support, other = rgb[roi], owned[roi], protected[roi]
+def outlined_parts(pixels):
+    """Find bounded light strokes with a dark rim in native coordinates."""
     white = (pixels.min(2) > 157) & (np.ptp(pixels, axis=2) < 55)
     gray = pixels.max(2)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), 8)
@@ -26,14 +24,34 @@ def joint_mask(rgb, owned, protected, zone, *, extend=False):
         local = np.s_[yy-2:yy+h+2, xx-2:xx+w+2]
         body = (labels[local] == i).astype(np.uint8)
         ring = (cv2.dilate(body, ellipse) != 0) & (body == 0)
-        if np.mean(gray[local][ring] < 112) < .73 or (other[local] & (body != 0)).any():
+        if np.mean(gray[local][ring] < 112) < .73:
             continue
-        inside = np.mean(support[local][body != 0]) > .5
         glyph = body[2:-2, 2:-2]
         shape = cv2.resize(glyph.astype(np.float32), (18,18), interpolation=cv2.INTER_AREA)
-        items.append((xx, yy, w, h, glyph, inside, shape))
+        items.append((xx, yy, w, h, glyph, shape))
         if len(items) > 768:
-            return np.zeros_like(support)
+            return []
+    return items
+
+
+def same_stroke(w, h, shape, sw, sh, exemplar):
+    return (.52 < h/sh < 1.9 and .65 < (w/h)/(sw/sh) < 1.55 and
+            np.minimum(shape,exemplar).sum() > .66*np.maximum(shape,exemplar).sum())
+
+
+def joint_mask(rgb, owned, protected, zone, *, extend=False, seed_origins=None):
+    x, y, right, bottom = zone
+    roi = np.s_[y:bottom, x:right]
+    pixels, support, other = rgb[roi], owned[roi], protected[roi]
+    gray = pixels.max(2)
+    items = []
+    for xx,yy,w,h,glyph,shape in outlined_parts(pixels):
+        local = np.s_[yy:yy+h,xx:xx+w]
+        body = glyph != 0
+        if other[local][body].any():
+            continue
+        inside = support[local][body].mean() > .5 and (seed_origins is None or (x+xx,y+yy) in seed_origins)
+        items.append((xx,yy,w,h,glyph,inside,shape))
     seeds = [item for item in items if item[5]]
     if len(seeds) < 8:
         return np.zeros_like(support)
@@ -42,9 +60,7 @@ def joint_mask(rgb, owned, protected, zone, *, extend=False):
     for xx, yy, w, h, glyph, inside, shape in items:
         if inside:
             core[yy:yy+h, xx:xx+w] |= glyph
-        elif any((extend or (abs(xx-sx)<150 and abs(yy-sy)<95)) and .52<h/sh<1.9
-                 and .65<(w/h)/(sw/sh)<1.55
-                 and np.minimum(shape, exemplar).sum() > .66*np.maximum(shape, exemplar).sum()
+        elif any((extend or (abs(xx-sx)<150 and abs(yy-sy)<95)) and same_stroke(w,h,shape,sw,sh,exemplar)
                  for sx, sy, sw, sh, _, _, exemplar in seeds):
             matches.append((xx, yy, w, h, glyph))
     # Without supplemental boxes, bridge adjacent copies only. Every shape
@@ -207,17 +223,31 @@ def tile_repair(rgb, zone, mask, protected, source, binding, backend, deadline, 
             commit = np.zeros((b-t,r-l), bool)
             commit[center] = page_mask[yy:ey,xx:ex]
             crop, inference, obstacle = rgb[tile], infer[tile], protected[tile]
-            remaining = deadline-time.monotonic()
-            if remaining <= 0 or not budget.available():
-                raise TimeoutError('joint reconstruction budget exhausted')
-            budget.calls += 1
-            req = rec.request(source,binding,[l,t,r,b],crop,inference,commit,obstacle,
-                              attempt=0,model=rec.model_identity(backend.config))
-            answer = backend.reconstruct(req,crop,inference,commit,obstacle,timeout=min(req['limits']['seconds'],remaining))
+            failure = None
+            while True:
+                remaining = deadline-time.monotonic()
+                if remaining <= 0 or not budget.available():
+                    raise TimeoutError('joint reconstruction budget exhausted')
+                budget.calls += 1
+                req = rec.request(source,binding,[l,t,r,b],crop,inference,commit,obstacle,
+                                  attempt=int(failure is not None),model=rec.model_identity(backend.config))
+                try:
+                    answer = backend.reconstruct(req,crop,inference,commit,obstacle,timeout=min(req['limits']['seconds'],remaining))
+                    break
+                except (RuntimeError,OSError,MemoryError,subprocess.SubprocessError) as error:
+                    if (router.config.get('backend') != 'auto' or backend.config['backend'] != 'sdxl-inpaint'
+                            or 'lama' not in router.config['models']):
+                        raise
+                    # Keep this tile's exact source and guards, and keep using the
+                    # available backend for the remaining tiles in this group.
+                    failure = dict(model=backend.config['backend'],revision=req['revision'],error=type(error).__name__)
+                    backend = rec.LocalReconstruction(router.config['models']['lama'],router.worker)
             req,inference,answer = rec.review_outline(router,req,answer,crop,inference,commit,obstacle,budget,deadline)
             result = rec.compose(req,crop,inference,commit,obstacle,answer)
             restored[yy-y:ey-y,xx-x:ex-x][commit[center]] = result[center][commit[center]]
             requests.append(dict(request=req, output_pixels_sha256=rec.pixels_hash(result)))
+            if failure is not None:
+                requests[-1]['worker_fallback'] = failure
             if 'outline_review' in answer:
                 requests[-1]['outline_review'] = answer['outline_review']
     return restored, requests
@@ -516,7 +546,90 @@ def plan_lettering(original, text, layout, raw, active, rows, artifacts, zone, p
     return stage,occupied,backings,placements
 
 
-def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, artifacts, font_resolver, style, *, force=False):
+
+def bound_refrains(raw, rows, preview_units, units):
+    """Bind repeated source text to the unit, selected reading and English rendition."""
+    polygons = {d['source_id']: np.int32(d['polygon']) for d in raw}
+    groups = {}
+    for i, (row, record) in enumerate(zip(rows, preview_units)):
+        binding = row.get('binding') or {}
+        ids = binding.get('member_ids', [])
+        decision = record.get('luna_decision') or {}
+        if (len(ids) != 1 or ids[0] not in polygons or not binding.get('text')
+                or record.get('unit_revision') != binding.get('unit_revision')
+                or record.get('unit',{}).get('unit_id') != binding.get('unit_id')):
+            continue
+        if decision:
+            if decision.get('category') != 'translation' or decision.get('english') != binding['text']:
+                continue
+            source = decision.get('source')
+        else:
+            unit = units[i]
+            selected = binding.get('reread_selected_revision') or unit.selected_revision
+            source = next((r.text for r in unit.readings if r.revision == selected), None)
+        if not isinstance(source,str):
+            continue
+        motif = sound_readings.repeat(''.join(source.split()))
+        if motif:
+            groups.setdefault(motif, []).append((i, polygons[ids[0]]))
+    return {motif: items for motif,items in groups.items() if 2 <= len(items) <= 32}
+
+
+def visually_repeated(pixels, probability, entries, origin):
+    """Associate actual outlined strokes in distinct impressions of the same refrain."""
+    parts = outlined_parts(pixels)
+    if not 8 <= len(parts) <= 384:
+        return {}
+    footprints = {}
+    extents = {}
+    support = [float((probability[y:y+h,x:x+w][glyph != 0] >= 64).mean())
+               for x,y,w,h,glyph,_ in parts]
+    confident = {k for k,score in enumerate(support) if score >= .20}
+    for i, polygon in entries:
+        local = polygon - origin
+        left,top,w,h = cv2.boundingRect(local)
+        extents[i] = (left,top,left+w,top+h)
+        inside = []
+        for k,(x,y,pw,ph,glyph,shape) in enumerate(parts):
+            if cv2.pointPolygonTest(local,(float(x+pw/2),float(y+ph/2)),False) < 0:
+                continue
+            inside.append(k)
+        if 2 <= len(inside) <= 128:
+            footprints[i] = inside
+    matched = {}
+    for i,inside in footprints.items():
+        left,top,right,bottom = extents[i]
+        # Two overlapping OCR proposals can describe the very same strokes.
+        # Only learn a shape from a physically separate, text-supported copy.
+        exemplars = set()
+        for j,other in footprints.items():
+            l,t,r,b = extents[j]
+            if r <= left or right <= l or b <= top or bottom <= t:
+                exemplars.update(confident.intersection(other))
+        seeds = set()
+        for k in inside:
+            x,y,w,h,_,shape = parts[k]
+            if any(same_stroke(w,h,shape,*parts[e][2:4],parts[e][-1]) for e in exemplars):
+                seeds.add(k)
+        if len(seeds) < 2:
+            continue
+        if right-left >= 220 and right-left > 2.2*(bottom-top):
+            # A different impression can lose an entire tiny accent or stroke
+            # to paper. Complete strongly text-supported rims directly next to
+            # verified strokes. Never use these additions as new anchors.
+            neighboring = np.zeros(pixels.shape[:2], np.uint8)
+            for k in seeds:
+                x,y,w,h = parts[k][:4]
+                cv2.rectangle(neighboring,(x-7,y-7),(x+w+7,y+h+7),1,-1)
+            for k in inside:
+                x,y,w,h = parts[k][:4]
+                if support[k] >= .88 and neighboring[y:y+h,x:x+w].any():
+                    seeds.add(k)
+        matched[i] = {(int(parts[k][0]+origin[0]),int(parts[k][1]+origin[1])) for k in seeds}
+    return matched
+
+
+def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, artifacts, font_resolver, style, *, force=False, preview_units=(), text_mask=None):
     extra = {d['source_id']: d for d in raw if d.get('reason') == 'supplemental_rotated_sound_region'
              and d.get('ocr_metadata',{}).get(outlined_sounds.POLICY)}
     discovered = {d['source_id']:d['text'] for d in raw if d.get('reason')=='frontier_discovery'
@@ -525,6 +638,53 @@ def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, a
     single_beats = set()
     corroborated = set()
     long_runs = {}
+    original = np.asarray(rgb)
+    groups = bound_refrains(raw, rows, preview_units, units) if text_mask is not None else {}
+    zones = None
+    visual = {}
+    native_corroborated = set()
+    if groups:
+        zones = outlined_sounds.zones(original,[d['polygon'] for d in raw if d['source_id'] not in extra])
+        # A detector sometimes bounds the whole refrain. The generic discovery
+        # zones deliberately exclude regions with no uncovered lettering. Two
+        # independently bound wide runs may still corroborate each other, but
+        # get repaired separately so the mask cannot bridge a panel gutter.
+        visual_zones = list(zones)
+        for items in groups.values():
+            wide = []
+            for i,poly in items:
+                x,y,w,h = cv2.boundingRect(poly)
+                if (220<=w<=1024 and w>2.2*h and w*h<=160000 and not
+                        any(l<=x+w/2<r and t<=y+h/2<b for l,t,r,b in zones)):
+                    wide.append((i,x,y,w,h))
+            for k,(i,x,y,w,h) in enumerate(wide):
+                for j,xx,yy,ww,hh in wide[k+1:]:
+                    if abs((yy+hh/2)-(y+h/2)) > .6*max(h,hh) or not (x+w<=xx or xx+ww<=x):
+                        continue
+                    frame=(max(0,min(x,xx)-16),max(0,min(y,yy)-16),
+                           min(rgb.width,max(x+w,xx+ww)+16),min(rgb.height,max(y+h,yy+hh)+16))
+                    if len(visual_zones)<4 and frame not in visual_zones and (frame[2]-frame[0])*(frame[3]-frame[1])<=450000:
+                        visual_zones.append(frame)
+                        long_runs[i]=(x,y,x+w,y+h)
+                        long_runs[j]=(xx,yy,xx+ww,yy+hh)
+        for x,y,r,b in visual_zones[:4]:
+            # A second local view costs one forward per qualifying panel.
+            entries = [(motif, [(i,p) for i,p in items
+                                if x <= p[:,0].mean() < r and y <= p[:,1].mean() < b])
+                       for motif,items in groups.items()]
+            entries = [(motif,items) for motif,items in entries if len(items) >= 2]
+            if not entries or (r-x)*(b-y)>900000:
+                continue
+            pixels = original[y:b,x:r]
+            try:
+                probability = np.maximum(text_mask.raw[y:b,x:r], text_mask.zoom(pixels))
+            except (ValueError, MemoryError, cv2.error):
+                probability = text_mask.raw[y:b,x:r]
+            for motif,items in entries:
+                matches = visually_repeated(pixels,probability,items,np.int32([x,y]))
+                if len(matches) >= 2:
+                    visual.update({i:(motif,seeds) for i,seeds in matches.items()})
+    long_runs = {i:box for i,box in long_runs.items() if i in visual}
     for i, (unit, row) in enumerate(zip(units, rows)):
         placed = row['status'] == 'automatic_composed'
         weak_source = not placed and row.get('reason_code') == 'uncorroborated_source'
@@ -545,17 +705,22 @@ def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, a
         single = beat and sound_readings.repeat(beat*2)==beat and reading.text in (
             beat,beat*len(ids),beat*2,beat[-1]+beat*len(ids))
         discovered_repeat = len(ids)==1 and beat==reading.text and sound_readings.repeat(reading.text)
-        if row.get('reason_code')=='component_spill' and not single:
+        if row.get('reason_code')=='component_spill' and not single and i not in visual:
             continue
-        if not placed and reading.origin != crop_readings.ENGINE and not (discovered_repeat or single):
+        if not placed and reading.origin != crop_readings.ENGINE and not (discovered_repeat or single or i in visual):
             continue
         motif = beat if single else sound_readings.repeat(reading.text) or sound_readings.clipped_motif(reading.text)
+        if i in visual:
+            motif = visual[i][0]
+            corroborated.update(ids)
+            single = False
         if motif:
             ids = set(binding['member_ids'])
             centers = [np.mean(d['polygon'], axis=0) for d in raw if d['source_id'] in ids]
             if centers:
                 if reading.origin == crop_readings.ENGINE and len(ids) == 1:
                     if not weak_source and not single:
+                        native_corroborated.update(ids)
                         corroborated.update(ids)
                     if reading.text.count(motif)>=4:
                         poly=next(d['polygon'] for d in raw if d['source_id'] in ids)
@@ -569,9 +734,9 @@ def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, a
                         single_beats.add(i)
     if not extra and not corroborated:
         return clean, text, []
-    original = np.asarray(rgb)
     plate = np.asarray(clean).copy()
-    zones = outlined_sounds.zones(original,[d['polygon'] for d in raw if d['source_id'] not in extra])
+    if zones is None:
+        zones = outlined_sounds.zones(original,[d['polygon'] for d in raw if d['source_id'] not in extra])
     # Discovery zones look for glyphs outside detector boxes. A correctly
     # localized long refrain may already cover every glyph in its strip.
     regions=[(zone,None) for zone in zones]
@@ -661,7 +826,10 @@ def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, a
             if backing:
                 l,t,r,b = backing
                 obstacle[t:b,l:r] |= ~backings[t:b,l:r]
-        mask = joint_mask(original,owned!=0,obstacle,zone,extend=not added and run_index is None)
+        seeds = None
+        if not added and not all_ids.intersection(native_corroborated) and all(i in visual for i,_,_,_ in active):
+            seeds = set().union(*(visual[i][1] for i,_,_,_ in active))
+        mask = joint_mask(original,owned!=0,obstacle,zone,extend=not added and run_index is None,seed_origins=seeds)
         if not mask.any():
             continue
         # Every newly placed target must have visible outlined ink in its own footprint.
@@ -690,6 +858,8 @@ def finish(rgb, clean, text, layout, erase, raw, units, rows, source, backend, a
         known = earlier & ~mask
         binding = dict(active[0][1], related_bindings=[item[1] for item in active[1:]])
         report = dict(bounds=zone,source_ids=sorted(all_ids))
+        if seeds is not None:
+            report['matched_native_strokes'] = len(seeds)
         reports.append(report)
         try:
             if selected is None:

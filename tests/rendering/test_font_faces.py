@@ -113,6 +113,17 @@ class FontFaces(unittest.TestCase):
         self.assertFalse(f.handwritten_columns([column(80, 9), column(30, 9)]))
         self.assertFalse(f.handwritten_columns([column(80, 0), column(30, 1)]))
 
+    def test_display_folds_fullwidth_latin_without_rewriting_transcript(self):
+        faces = f.ApprovedFaces(self.manifest, 'latin')
+        row = {'binding': {'text': 'Ｌiｎux！'}}
+        faces.resolve_display(row)
+        self.assertEqual(row['binding']['text'], 'Ｌiｎux！')
+        self.assertEqual(row['font_selection']['display_text'], 'Linux!')
+        self.assertFalse(row['font_selection']['exact_target_preserved'])
+        row = {'binding': {'text': 'Ａ★'}}
+        faces.resolve_display(row)
+        self.assertEqual(row['font_selection']['display_text'], 'A*')
+
     def test_source_role_respects_whole_target_coverage_and_cache(self):
         primary = self.manifest['fonts'][0]
         for role, weight in [('handwriting', 'regular'), ('shout', 'bold')]:

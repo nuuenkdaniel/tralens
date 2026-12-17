@@ -32,6 +32,27 @@ class Contracts(unittest.TestCase):
                 new.replace(file)
                 self.assertNotEqual(rec._sdxl_identity(root, [file]), identity)
 
+    def test_colored_punctuation_requires_matching_stems_and_dots(self):
+        from tralens.rendering.source_support import printed_exclamations
+        img = np.full((180,300,3),[229,165,110],np.uint8)
+        own = np.zeros(img.shape[:2],bool)
+        own[35:150,25:282] = True
+        prior = np.zeros_like(own)
+        for x in (48,75,103):
+            img[70:122,x:x+11] = [75,35,18]
+            prior[65:127,x-3:x+14] = True
+        for x in (208,233,258):
+            img[52:107,x:x+8] = [75,35,18]
+            img[114:124,x:x+8] = [75,35,18]
+        blocked = np.zeros_like(own)
+        extra = printed_exclamations(img,own,prior,blocked,3)
+        self.assertIsNotNone(extra)
+        self.assertTrue(extra[84,210] and extra[118,260])
+        self.assertFalse(extra[90,194])
+        self.assertIsNone(printed_exclamations(img,own,prior,blocked,2))
+        blocked[118,260] = True
+        self.assertIsNone(printed_exclamations(img,own,prior,blocked,3))
+
     def test_broad_box_preserves_visible_branches_and_rejects_ambiguous_ink(self):
         import cv2
         from tralens.rendering import stroke_repair
@@ -191,6 +212,33 @@ class Contracts(unittest.TestCase):
             worker.side_effect = lambda *args, **kwargs: initial
             with self.assertRaises(rec.BindingError):
                 review(rec.Budget())
+
+    def test_wide_lama_feathers_native_requests_and_never_commits_a_partial_result(self):
+        crop = np.full((80, 720, 3), 180, np.uint8)
+        protected = np.zeros(crop.shape[:2], bool)
+        protected[35:38, 422:430] = True
+        mask = np.zeros_like(protected)
+        mask[30:45, 16:699] = True
+        mask &= ~protected
+        router = rec.LocalReconstruction({'backend':'auto','models':{'lama':{'backend':'lama-onnx-512'}}})
+        args = (router, {'size':[800,160]}, {'member_ids':[1], 'request_revision':'x','text':'Bang!'},
+                [33,11,753,91], crop, mask, mask, protected)
+        def predict(req, original, *_masks, timeout):
+            value = 40 if req['origin'][0] == 33 else 140
+            return {'request_revision':req['revision'], 'pixels':np.full_like(original, value)}
+        with patch.object(rec.LocalReconstruction, 'reconstruct', side_effect=predict) as worker:
+            self.assertIsNone(rec.wide_lama(*args, rec.Budget(maximum_calls=1)))
+            worker.assert_not_called()
+            budget = rec.Budget(maximum_calls=2)
+            result, revisions = rec.wide_lama(*args, budget)
+            self.assertEqual(budget.calls, 2)
+            self.assertEqual(len(set(revisions)), 2)
+            np.testing.assert_array_equal(result[~mask], crop[~mask])
+            self.assertEqual(tuple(result[40,[100,310,640],0]), (40,90,140))
+            worker.side_effect = lambda req,*args,**kwargs: {'request_revision':'foreign','pixels':args[0]}
+            with self.assertRaises(rec.BindingError):
+                rec.wide_lama(*args, rec.Budget())
+            self.assertTrue((crop==180).all())
 
     def test_foreign_results_mask_drift_and_outside_pixels(self):
         crop=np.full((32,40,3),123,np.uint8)

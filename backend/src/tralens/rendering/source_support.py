@@ -227,7 +227,7 @@ def hollow_effect_masks(crop, own, protected, probability):
         return commit,inference
 
 
-def derive(crop,own,protected,probability):
+def derive(crop,own,protected,probability,*,source_text=''):
     n.require(probability.shape==own.shape and probability.dtype==np.uint8,
         'source support needs native uint8 probability')
     n.require(crop.shape==(*own.shape,3) and crop.dtype==np.uint8,
@@ -324,7 +324,69 @@ def derive(crop,own,protected,probability):
             if refined.sum() < support.sum():
                 support = refined
                 evidence.update(painted_stroke_support=True, support_pixels=int(refined.sum()))
+    text = source_text.rstrip()
+    count = len(text) - len(text.rstrip('!！'))
+    if 2<=count<=5:
+        terminal = printed_exclamations(crop,own,support,protected,count)
+        if terminal is not None:
+            support |= terminal
+            evidence.update(matched_terminal_marks=count, support_pixels=int(support.sum()))
     return support,evidence
+
+
+def printed_exclamations(crop, own, support, protected, count):
+    """Recover the shafts and dots of a repeated colored mark from the source ink."""
+    if not 2 <= count <= 5 or own.sum() < 2500:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    seeds = support & own & (gray <= np.percentile(gray[own], 25))
+    if seeds.sum() < 96:
+        return None
+    samples = crop[seeds].astype(np.int32)
+    bins = (samples//16) @ np.array([256,16,1])
+    mode = np.bincount(bins).argmax()
+    if np.mean(bins==mode) < .30:
+        return None
+    ink = np.median(samples[bins==mode],axis=0)
+    if np.ptp(ink) < 22 or np.median(gray[own]) - np.mean(ink) < 40:
+        return None
+    core = np.max(np.abs(crop.astype(np.int16)-ink), axis=2) < 26
+    nlabels,labels,stats,centers = cv2.connectedComponentsWithStats(core.astype(np.uint8))
+    if nlabels > 4096:
+        return None
+    x,y,w,h = cv2.boundingRect(own.astype(np.uint8))
+    stems, dots, body = [], [], []
+    for i in np.unique(labels[own & core]):
+        l,t,wi,hi,area = stats[i]
+        if area<20 or l==0 or t==0 or l+wi==own.shape[1] or t+hi==own.shape[0]:
+            continue
+        roi = np.s_[t:t+hi,l:l+wi]
+        part = labels[roi]==i
+        owned = own[roi][part].mean()
+        if owned < .50 or protected[roi][part].any():
+            continue
+        if owned > .92 and support[roi][part].mean() > .3:
+            body.append(i)
+        if centers[i,0] < x+.55*w:
+            continue
+        if .22*h <= hi <= .9*h and hi>2.6*wi:
+            stems.append(i)
+        elif .045*h <= hi <= .36*h and wi<=hi<=3*wi:
+            dots.append(i)
+    if len(stems)!=count:
+        return None
+    paired = set()
+    for i in stems:
+        l,t,wi,hi,_ = stats[i]
+        yy,xx = np.where(labels[t:t+hi,l:l+wi]==i)
+        slope,intercept = np.polyfit(yy, xx, 1)
+        hits = [j for j in dots if -.06*hi <= stats[j,1]-(t+hi) <= .3*hi
+                and abs(centers[j,0]-(l+intercept+slope*(centers[j,1]-t))) <= max(3,.55*wi)]
+        if len(hits)!=1 or hits[0] in paired:
+            return None
+        paired.add(hits[0])
+    extra = p.dilate(np.isin(labels, [*stems,*paired,*body]),2) & ~protected
+    return extra if (extra & ~support).sum() >= 16 else None
 
 
 def painted_stroke_fill(crop, mask, obstacle, *, slanted=False, pale_ink=False, measured_outline=False):

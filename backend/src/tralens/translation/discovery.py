@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from PIL import Image, ImageDraw
 
 
-def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"):
+def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese", unread=()):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         with Image.open(image) as source:
@@ -27,6 +27,8 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
         prompt = (f'Scan the entire {language} comic in image 1 for missed dialogue, handwritten asides, '
                   'signs and sound effects. Image 2 is the identical page with cyan outlines around EVERY '
                   f'existing reading. Return ONLY visible {language} lettering outside the existing polygons. '
+                  'Inspect small handwritten notes beside faces and between balloons, even next to outlined effects. '
+                  'Never split one sound into multiple beats merely because an outline covers part of a word. '
                   'For partially detected phrases report only separate uncovered characters if independently meaningful. '
                   'Exclude furigana repeating a detected word, pure punctuation, Latin lettering, motion lines, '
                   f'and drawings. Empty regions is a valid result. Give exact {language} transcription, concise '
@@ -38,8 +40,67 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
             prompt += (' Follow the visible trail of these repeated characters: '+', '.join(sorted(repeated))+
                        '. Inspect gaps between consecutive outlines, especially where a character crosses '
                        'clothing or changes direction. Return only an additional visible occurrence.')
-        result = frontier.infer(root, model, prompt, [image, outline], schema, timeout)
-    return result['regions']
+        images = [image, outline]
+        if unread:
+            from .luna import crop_sheet
+            ids = {row['id']: row['box'] for row in unread}
+            sheet = root/'unread.png'
+            with Image.open(image) as original:
+                crop_sheet(original.convert('RGB'),unread).save(sheet)
+            images.append(sheet)
+            props = {'id':{'type':'integer','enum':list(ids)},'source':{'type':'string'}}
+            schema['properties']['reread'] = {'type':'array','items':{'type':'object','properties':props,
+                'required':list(props),'additionalProperties':False}}
+            schema['required'].append('reread')
+            prompt += (f' The last image magnifies exact detector boxes that had no OCR reading. '
+                       f'For reread, return the ID and exact visible {language} characters only when '
+                       'the crop clearly contains lettering. Ignore the margin around each crop. '
+                       'Omit drawings, motion lines, illegible marks, and text belonging to another box. '
+                       'Keep these targets out of the regions list.')
+        result = frontier.infer(root, model, prompt, images, schema, timeout)
+    regions = result['regions']
+    if not unread or not isinstance(regions,list):
+        return regions
+    responses = result.get('reread',[])
+    if not isinstance(responses,list):
+        return regions
+    counts = Counter(r['id'] for r in responses if isinstance(r,dict) and type(r.get('id')) is int)
+    verified = []
+    for row in responses:
+        if not isinstance(row,dict) or type(row.get('id')) is not int:
+            continue
+        identity = row['id']
+        if identity in ids and counts[identity]==1 and isinstance(row.get('source'),str):
+            x,y,r,b = ids[identity]
+            coords = [round(v*1000/marked.size[i%2]) for i,v in enumerate((x,y,r+1,b+1))]
+            verified.append(dict(box=coords,source=row['source'],empty_id=identity))
+    return [*verified,*regions]
+
+
+def _overlapping_label(blank, original):
+    """Two rejected/uncertain crops can cut across the same multi-line label."""
+    l,t,r,b = blank.bbox
+    neighbors = []
+    for other in original:
+        x,y,u,v = other.bbox
+        if other is not blank and min(u,r)>=max(l,x) and min(v,b)>=max(t,y):
+            neighbors.append(other)
+    if len(neighbors)!=1:
+        return None
+    other = neighbors[0]
+    if (other.reason!='neighbor_overlap' or not 0<len(other.selected_text.strip())<=4
+            or other.paddle_confidence>=.85):
+        return None
+    x,y,u,v = other.bbox
+    overlap = (min(r,u)-max(l,x)+1)*(min(b,v)-max(t,y)+1)
+    if overlap < .45*max((r-l+1)*(b-t+1),(u-x+1)*(v-y+1)):
+        return None
+    bounds = min(x,l),min(y,t),max(u,r),max(v,b)
+    l,t,r,b = bounds
+    if any(box is not blank and box is not other and min(box.bbox[2],r)>=max(l,box.bbox[0])
+           and min(box.bbox[3],b)>=max(t,box.bbox[1]) for box in original):
+        return None
+    return other,bounds
 
 
 def extend(engine, image, size, model, timeout, *, repeated=(), language="Japanese"):
@@ -56,6 +117,21 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
     options = {"language": language} if language != "Japanese" else {}
     if repeated:
         options["repeated"] = repeated
+    shared_labels = {}
+    if unread and not repeated:
+        crops = []
+        for identity,box in unread.items():
+            l,t,r,b = box.bbox
+            if (type(identity) is int and 0<=l<r<size[0] and 0<=t<b<size[1]
+                    and min(r-l,b-t)>=7 and (r-l)*(b-t)<=size[0]*size[1]//12):
+                shared = _overlapping_label(box, original)
+                bounds = box.bbox
+                if shared:
+                    other,bounds = shared
+                    shared_labels[identity] = (other,bounds)
+                crops.append(dict(id=identity,box=bounds,magnify=True))
+        if crops:
+            options['unread'] = crops[:12]
     proposals = propose(image, polygons, model, timeout, **options)
     if not isinstance(proposals, list):
         raise ValueError('invalid frontier discovery response')
@@ -91,9 +167,16 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
         if r-x<2 or b-y<2 or (r-x)*(b-y)>size[0]*size[1]//4:
             report['skipped'].append([i,'invalid_extent'])
             continue
+        shared = shared_labels.get(row.get('empty_id'))
+        if shared:
+            other,bounds = shared
+            expected = [round((v+(j>=2))*1000/size[j%2]) for j,v in enumerate(bounds)]
+            if coords!=expected or other.box_id in recovered or row['empty_id'] in recovered:
+                report['skipped'].append([i,'unbound_shared_label'])
+                continue
         occupied = covered.crop((x,y,r,b))
         free = occupied.histogram()[0] / (occupied.width * occupied.height)
-        if free < .75:
+        if free < .75 and not shared:
             # Two angled beats can have intersecting box corners while their
             # centers and most of both glyphs remain separate.
             adjacent = source in trail and free >= .60 and not covered.getpixel(((x+r)//2,(y+b)//2))
@@ -121,6 +204,11 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
             overlap = max(0,min(r,right+1)-max(x,left))*max(0,min(b,bottom+1)-max(y,top))
             if overlap >= .65*(r-x)*(b-y) and overlap >= .45*(right+1-left)*(bottom+1-top):
                 matches.append(key)
+        if shared:
+            matches = [row['empty_id']]
+        if 'empty_id' in row and matches!=[row['empty_id']]:
+            report['skipped'].append([i,'unbound_empty_reading'])
+            continue
         if len(matches)>1:
             report['skipped'].append([i,'ambiguous_empty_detections'])
             continue
@@ -128,7 +216,9 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
             report['skipped'].append([i,'page_capacity'])
             continue
         identity = next_id+len(added)
-        box = Text_Box(identity,0.0,[(x,y),(r-1,y),(r-1,b-1),(x,b-1)],source,review=1)
+        polygon = (unread[matches[0]].paddle_poly if 'empty_id' in row and not shared
+                   else [(x,y),(r-1,y),(r-1,b-1),(x,b-1)])
+        box = Text_Box(identity,0.0,polygon,source,review=1)
         box.reason = 'frontier_discovery'
         box.selected_engine = OCREngine.FRONTIER
         box.ocr_metadata = {'candidates':{'frontier':source},'frontier_discovery':{'model':model,'proposal':row}}
@@ -138,6 +228,11 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
                 'polygon':prior.paddle_poly.tolist(),'reason':prior.reason,'confidence':float(prior.paddle_confidence)}
             recovered.add(prior.box_id)
             report.setdefault('recovered_ids',[]).append(prior.box_id)
+        if shared:
+            other,bounds = shared
+            recovered.add(other.box_id)
+            box.ocr_metadata['overlapping_detection'] = {'source_id':other.box_id,'text':other.selected_text,
+                'polygon':other.paddle_poly.tolist(),'reason':other.reason,'confidence':float(other.paddle_confidence)}
         added.append(box)
         report['added_ids'].append(identity)
         draw.rectangle((x,y,r-1,b-1), fill=1)

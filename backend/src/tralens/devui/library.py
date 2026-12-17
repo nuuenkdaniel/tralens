@@ -37,6 +37,8 @@ def chapter_language(value):
 
 
 def reading_text(manifest, detections):
+    from ..rendering.document import transcript_binding
+
     polygons = {d['source_id']: d['polygon'] for d in detections}
     lines = []
     minimum = None
@@ -48,8 +50,8 @@ def reading_text(manifest, detections):
     else:
         ordered = sorted(manifest['units'], key=lambda item: item.get('reading_order', len(manifest['units'])))
     for row in ordered:
-        binding = row.get('binding')
-        if not binding or row.get('reason_code') in ('uncorroborated_source', 'replacement_unchanged_text'):
+        binding = transcript_binding(row)
+        if not binding:
             continue
         points = [pt for member in binding['member_ids'] for pt in polygons[member]]
         xs, ys = zip(*points)

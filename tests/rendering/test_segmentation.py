@@ -39,6 +39,17 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(model.evidence['resized_size'], [180, 130])
             self.assertEqual(model.evidence['padding_right_bottom'], [844, 894])
             self.assertEqual(model.evidence['forwards'], 1)
+            region = model.zoom(np.full((90,240,3),255,np.uint8))
+            self.assertEqual(region.shape, (90,240))
+            self.assertEqual(model.evidence['region_forwards'], 1)
+            model.zoom(np.full((90,240,3),255,np.uint8))
+            self.assertEqual(net.forward.call_count, 3)
+            self.assertEqual(load.call_count, 2)
+            # A 2x view starts at the upper left and pads the rest of the canvas.
+            blob = net.setInput.call_args.args[0]
+            self.assertEqual(blob[0,0,179,479],1)
+            self.assertEqual(blob[0,0,180,480],0)
+            self.assertTrue((model.raw == 127).all())
             self.assertEqual(load.call_args.args[0].tobytes(), content)
             net.setPreferableTarget.assert_called_with(cv2.dnn.DNN_TARGET_CPU)
             net.forward.return_value = [np.full((1, 1, 1024, 1024), np.nan, np.float32)]

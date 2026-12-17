@@ -38,19 +38,39 @@ class TextMask:
     """Bounded CPU forward reusable by the detector and the renderer for the same page."""
     def __init__(self, rgb, spec):
         n.require(rgb.mode == 'RGB' and rgb.width*rgb.height <= 16_000_000, 'text-mask source budget/mode')
+        source = np.array(rgb)
+        h, w = source.shape[:2]
+        started = time.perf_counter()
+        self.raw, (rw,rh) = self._predict(self._load(spec), source)
+        self._region_net = None
+        self.evidence = {'checkpoint': spec, 'source_pixels_sha256': n.digest(rgb.tobytes()),
+            'mask_sha256': n.digest(self.raw.tobytes()), 'seconds': time.perf_counter()-started,
+            'native_size': [w, h], 'resized_size': [rw, rh], 'padding_right_bottom': [1024-rw, 1024-rh],
+            'input': 'RGB NCHW float32 /255; black bottom/right padding; no channel reversal',
+            'mapping': 'uint8 quantization then unpad then linear resize to native coordinates',
+            'polarity': 'grayscale text probability; not erasure permission', 'forwards': 1}
+
+    @staticmethod
+    def _load(spec):
         content = n.read_explicit(Path(spec['path']), 128*1024*1024)
         n.require(len(content) == MODEL_BYTES and n.digest(content) == spec['sha256'] == MODEL_SHA256,
                   'text-mask checkpoint changed after preflight')
-        source = np.array(rgb)
-        h, w = source.shape[:2]
-        rw, rh = (w, h) if max(w, h) <= 1024 else (round(w*1024/max(w, h)), round(h*1024/max(w, h)))
-        resized = source if (rw, rh) == (w, h) else cv2.resize(source, (rw, rh), interpolation=cv2.INTER_LINEAR)
-        padded = cv2.copyMakeBorder(resized, 0, 1024-rh, 0, 1024-rw, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-        started = time.perf_counter()
         try:
             net = cv2.dnn.readNetFromONNX(np.frombuffer(content, dtype=np.uint8))
             net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
             net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            return net
+        except cv2.error as error:
+            raise ValueError('text-mask ONNX backend failed') from error
+
+    @staticmethod
+    def _predict(net, source, *, zoom=False):
+        h, w = source.shape[:2]
+        scale = min(2 if zoom else 1, 1024/max(w,h))
+        rw, rh = max(1,round(w*scale)), max(1,round(h*scale))
+        resized = source if (rw, rh) == (w, h) else cv2.resize(source, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        padded = cv2.copyMakeBorder(resized, 0, 1024-rh, 0, 1024-rw, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        try:
             net.setInput(cv2.dnn.blobFromImage(padded, scalefactor=1/255., size=(1024, 1024), swapRB=False, crop=False))
             outputs = net.forward(net.getUnconnectedOutLayersNames())
         except cv2.error as error:
@@ -61,13 +81,21 @@ class TextMask:
         n.require(np.isfinite(probability).all() and probability.min() >= 0 and probability.max() <= 1,
                   'invalid text-mask probability values')
         raw = (probability[:rh, :rw]*255).astype(np.uint8)
-        self.raw = raw if (rw, rh) == (w, h) else cv2.resize(raw, (w, h), interpolation=cv2.INTER_LINEAR)
-        self.evidence = {'checkpoint': spec, 'source_pixels_sha256': n.digest(rgb.tobytes()),
-            'mask_sha256': n.digest(self.raw.tobytes()), 'seconds': time.perf_counter()-started,
-            'native_size': [w, h], 'resized_size': [rw, rh], 'padding_right_bottom': [1024-rw, 1024-rh],
-            'input': 'RGB NCHW float32 /255; black bottom/right padding; no channel reversal',
-            'mapping': 'uint8 quantization then unpad then linear resize to native coordinates',
-            'polarity': 'grayscale text probability; not erasure permission', 'forwards': 1}
+        native = raw if (rw, rh) == (w, h) else cv2.resize(raw, (w, h), interpolation=cv2.INTER_LINEAR)
+        return native, (rw,rh)
+
+    def zoom(self, pixels):
+        """One higher-resolution vote for a candidate outlined-lettering group."""
+        n.require(0 < pixels.shape[0]*pixels.shape[1] <= 900000, 'text-mask region budget')
+        started = time.perf_counter()
+        # The page forward can run before a long translation. Keep a network
+        # resident only on pages that actually need the additional local views.
+        if self._region_net is None:
+            self._region_net = self._load(self.evidence['checkpoint'])
+        native, _ = self._predict(self._region_net, pixels, zoom=True)
+        self.evidence['region_forwards'] = self.evidence.get('region_forwards', 0) + 1
+        self.evidence['region_seconds'] = self.evidence.get('region_seconds', 0.) + time.perf_counter() - started
+        return native
 
 
 def dilate(mask, radius):

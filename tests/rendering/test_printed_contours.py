@@ -51,6 +51,22 @@ class HollowEffectTests(unittest.TestCase):
         self.assertTrue(np.array_equal(plate[70:81,179:184],paper[70:81,179:184]))
         self.assertIsNone(colored_title(paper,np.ones_like(protected),protected,(hue+90)%180))
 
+    def test_title_art_repair_uses_only_ink_gaps_beside_visible_art(self):
+        from tralens.rendering.printed_contours import cover_art_under_title
+        stock=np.array([247,226,202])
+        image=np.full((150,260,3),stock,np.uint8)
+        mask=np.zeros(image.shape[:2],bool)
+        mask[20:115,35:59]=True
+        mask[20:115,155:179]=True
+        protected=np.zeros_like(mask)
+        self.assertIsNone(cover_art_under_title(image,mask,protected,stock))
+        image[80:,:]=(74,45,30)
+        image[mask]=(245,140,0)
+        gap=cover_art_under_title(image,mask,protected,stock)
+        self.assertTrue(gap[100,165])
+        self.assertFalse(gap[30,165])
+        self.assertFalse((gap&~mask).any())
+
     def test_interrupted_rule_needs_matching_ink_on_both_sides(self):
         crop = np.full((80,60,3),255,np.uint8)
         crop[:27,25] = 50
