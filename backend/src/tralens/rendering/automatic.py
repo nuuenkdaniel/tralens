@@ -366,8 +366,26 @@ def derive_plan(rgb, detections, member_ids, *, context=None):
 
 
 def implementation_hash():
-    return n.revision({name: n.digest(n.read_explicit(Path(__file__).parent.resolve()/name, 256*1024))
-                       for name in ('automatic.py', 'orientation.py', '../ocr/turned_print.py', 'document.py', '../ocr/printed_page.py', 'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py', 'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py', 'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py', 'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py', 'outlined_sound_cleanup.py', 'table_cells.py', 'compact_lettering.py', 'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py', '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py', '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py', '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py', '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py', '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py', '../ocr/display_readings.py', '../ocr/painted_titles.py', '../ocr/ink_groups.py', '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py', '../ocr/source_localization.py')})
+    modules = (
+        'automatic.py', 'orientation.py', '../ocr/turned_print.py', 'document.py', '../ocr/printed_page.py',
+        'natural.py', 'font_faces.py', 'styles.py', 'preparation.py', 'review.py', 'typography.py',
+        'restoration.py', 'segmentation.py', 'source_support.py', 'source_extents.py', 'best_effort.py',
+        'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py',
+        'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py',
+        'outlined_sound_cleanup.py', 'display_strokes.py', 'table_cells.py', 'compact_lettering.py',
+        'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py',
+        '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py',
+        '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py',
+        '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py',
+        '../ocr/sound_readings.py', '../ocr/outlined_sounds.py', '../ocr/outlined_run.py',
+        '../ocr/handwritten.py', '../ocr/handwritten_lines.py', '../ocr/repeated_effects.py',
+        '../ocr/masked_lines.py', '../ocr/detached_kana.py', '../ocr/sideways_sound.py',
+        '../ocr/display_readings.py', '../ocr/painted_titles.py', '../ocr/ink_groups.py',
+        '../ocr/quality_reread.py', '../ocr/quality_lines.py', '../ocr/quality_groups.py',
+        '../ocr/source_localization.py',
+    )
+    root = Path(__file__).parent.resolve()
+    return n.revision({name: n.digest(n.read_explicit(root / name, 256*1024)) for name in modules})
 
 
 def _report_html(report):
@@ -751,12 +769,20 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                     verify_crop=lambda: unit.selected.origin=='raw_main_reading' and
                         confirms_raw(crop_records.get(unit.unit_id),unit,proposals[unit.unit_id],rgb,raw))
                 if preserve:
+                    if preserve == rc.LARGE_DISPLAY and (max_units is None or eligible+coverage_eligible <= max_units):
+                        row['large_display'] = True
                     raise AutomaticSkip(*preserve)
                 if (removal_policy=='aggressive' and confidence_settings is None and len(source_lines)==1
                         and source_lines[0].get('reason')=='color_ink_title_extent'
                         and source_lines[0].get('ocr_metadata',{}).get('painted_title')
                         and binding['text']!=source_word):
                     raise AutomaticSkip('painted_cover_title','Use only the measured pigment on the cover stock.')
+                if (is_coverage and len(source_lines) == 1 and removal_policy == 'aggressive'
+                        and reconstruction_policy == 'auto' and confidence_settings is None
+                        and (max_units is None or eligible + coverage_eligible <= max_units)
+                        and re.fullmatch(r'[ぁ-ヺ一-鿿가-힣]{1,10}[!！?？…]{1,5}', source_word)
+                        and np.ptp(source_lines[0]['polygon'], axis=0).min() >= 89):
+                    row['painted_display'] = True
             if (is_coverage and removal_policy == 'aggressive' and not binding.get('reread_selected_revision')
                     and not (preview_doc.get('settings', {}).get('profile') in ('page', 'panel', 'atlas', 'reviewed')
                         and (record.get('luna_decision') or {}).get('category') == 'translation'
@@ -1308,6 +1334,11 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             except (ValueError,OSError,cv2.error) as error:
                 report['repeated_stroke_error'] = str(error)
         with reconstruction.page_backend(reconstruction_spec) as backend:
+            display_artifacts, display_repairs = {}, []
+            if reconstruction_policy == 'auto' and visibility_policy == 'always-show' and confidence_settings is None:
+                from . import display_strokes
+                clean, text, display_repairs = display_strokes.finish(rgb, clean, text, layout_union, erase_union,
+                    raw, report['units'], source, backend, display_artifacts, faces.resolve, style)
             try:
                 report['units'],clean,text,composite,erase_union,layout_union,recovery_artifacts,report['reconstruction_summary'] = aggressive.recover(
                     rgb,source,raw,report['units'],clean,text,erase_union,layout_union,*faces.primary,style,
@@ -1331,6 +1362,8 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 report['units'],source,backend,recovery_artifacts,faces.resolve,style,
                 force=visibility_policy=='always-show' and confidence_settings is None,
                 preview_units=preview_doc['units'], text_mask=text_mask if reconstruction_policy == 'auto' else None)
+            joint_repairs.extend(display_repairs)
+            recovery_artifacts.update(display_artifacts)
         if joint_repairs:
             report['outlined_sound_cleanup'] = joint_repairs
             composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')

@@ -14,6 +14,48 @@ POLICY='source_bound_semantic_strokes_v4_thin_contacts'
 CONTEXT_POLICY='inference_only_neighbor_lettering_v1'
 
 
+def paper_label(crop, own, protected):
+    """Measure a closed four-sided paper label inside a coarse OCR footprint."""
+    if max(own.shape) > 720:
+        return None
+    x, y, width, height = cv2.boundingRect(np.uint8(own))
+    if height < 16 or width < height:
+        return None
+    light = crop.min(axis=2)
+    # Find paper regions even when the label is itself inside another frame.
+    contours, _ = cv2.findContours(np.uint8(light >= 232), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    area = int(own.sum())
+    found = None
+    for contour in contours:
+        face = -cv2.contourArea(contour, oriented=True)
+        if not .45*area <= face <= 1.8*area:
+            continue
+        left, top, w, h = cv2.boundingRect(contour)
+        if (left <= 0 or top <= 0 or left+w >= own.shape[1] or top+h >= own.shape[0]
+                or not left < x+width/2 < left+w or not top < y+height/2 < top+h):
+            continue
+        quad = cv2.approxPolyDP(contour, .025*cv2.arcLength(contour, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        _, (long, short), angle = cv2.minAreaRect(contour)
+        if long < short:
+            long, short, angle = short, long, angle-90
+        if short < 16 or long < 1.25*short or abs(angle) > 40 or face < .80*long*short:
+            continue
+        inside = cv2.drawContours(np.zeros_like(light), [contour], 0, 1, cv2.FILLED).astype(bool)
+        if (inside & protected).any() or (own & inside).sum() < .75*min(inside.sum(), area):
+            continue
+        ink = inside & (light < 230)
+        if (not .05 <= ink[inside].mean() <= .37 or (ink & ~own).any()
+                or np.mean(light[inside & ~ink] > 249) < .86 or (ink & ~p.erode(inside, 1)).any()
+                or np.mean(crop[ink].max(1) < 100) < .16):
+            continue
+        if found is not None:
+            return None
+        found = inside, p.dilate(ink, 1) & inside, -angle
+    return found
+
+
 def isolated_printed_strokes(crop, own, protected):
     """Separate an isolated inscription from a seam or frame at its boundary."""
     ink = own & (crop.max(axis=2) < 174)
@@ -227,6 +269,42 @@ def hollow_effect_masks(crop, own, protected, probability):
         return commit,inference
 
 
+def shaded_strokes(gray, own, protected, support, thickness):
+    """Follow lettering by local contrast when a shaded backdrop joins all the ink."""
+    if not 18 <= thickness <= 128 or own.sum() < 1.6 * thickness**2:
+        return None
+    radius = round(.15 * thickness)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2)
+    ground = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    delta = cv2.subtract(ground, gray)
+    ink = (delta >= 29) & (delta > .35 * ground)
+    count, labels, boxes, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    if count > 4096:
+        return None
+    # Require independent, narrow components of matching contrast on this
+    # baseline, including both verified strokes and ink that the mask missed.
+    strokes = np.zeros_like(own)
+    neighborhood = p.dilate(own, min(10, radius))
+    levels = []
+    for label in np.unique(labels[ink & own]):
+        x,y,w,h,area = boxes[label]
+        if max(w,h) > 1.4 * thickness or area < max(8, .007 * thickness**2):
+            continue
+        roi = np.s_[y:y+h,x:x+w]
+        part = labels[roi] == label
+        if ((part & neighborhood[roi]).sum() < .90*area or (part & own[roi]).sum() < .35*area
+                or (part & protected[roi]).any()):
+            continue
+        levels.append(np.median(delta[roi][part] / ground[roi][part]))
+        strokes[roi] |= part
+    if len(levels) < 3 or np.std(levels) > .13:
+        return None
+    covered = support[strokes].mean()
+    if not .24 < covered < .90 or not .04 <= strokes[own].mean() <= .43:
+        return None
+    return p.dilate(strokes, 2) & ~protected
+
+
 def derive(crop,own,protected,probability,*,source_text=''):
     n.require(probability.shape==own.shape and probability.dtype==np.uint8,
         'source support needs native uint8 probability')
@@ -324,6 +402,11 @@ def derive(crop,own,protected,probability,*,source_text=''):
             if refined.sum() < support.sum():
                 support = refined
                 evidence.update(painted_stroke_support=True, support_pixels=int(refined.sum()))
+    if light and narrow and not chosen and support.sum() < .75 * own.sum():
+        local = shaded_strokes(gray, own, protected, support, thickness)
+        if local is not None:
+            support |= local & limit
+            evidence.update(shaded_strokes=True, support_pixels=int(support.sum()))
     text = source_text.rstrip()
     count = len(text) - len(text.rstrip('!！'))
     if 2<=count<=5:

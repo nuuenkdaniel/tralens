@@ -260,6 +260,43 @@ class OutlinedSoundTests(unittest.TestCase):
         divergent = iter(['うみのいろ', 'うみいろ', 'うみのいろ'])
         self.assertIsNone(colored_word(image, boxes, lambda _: next(divergent)))
 
+    def test_outline_rereads_require_matching_ink_and_agreement(self):
+        from tralens.ocr import outlined_run
+
+        pixels = np.full((160, 240, 3), 255, np.uint8)
+        for x in (56, 102, 148):
+            cv2.circle(pixels, (x, 76), 17, (0, 0, 0), 4)
+        cv2.line(pixels, (79, 6), (79, 150), (30, 30, 30), 1)
+        original = Text_Box(3, .92, [[82, 52], [122, 52], [122, 100], [82, 100]], '3')
+        def read(values):
+            def reader(images):
+                self.assertEqual(len(images), 3)
+                self.assertTrue(all(img.shape[1] > 120 for img in images))
+                return [dict(rec_text=s, rec_score=q) for s,q in values]
+            return reader
+        boxes = [original]
+        for other in ('abc', 'キン', 'ツッ', 'ABC'):
+            outlined_run.recover(pixels, boxes, read([('カンッ', .95), (other, .86), ('カンッ', .3)]))
+            self.assertIs(boxes[0], original)
+        boxes.append(Text_Box(4, .95, [[130,50],[169,50],[169,101],[130,101]],'隣の字'))
+        outlined_run.recover(pixels, boxes, lambda _:self.fail('neighbor occupies the letter'))
+        boxes.pop()
+        outlined_run.recover(pixels, boxes, read([('3',.87), ('カンッ',.91), ('カンッ',.84)]))
+        box = boxes[0]
+        self.assertEqual((box.box_id, box.text, box.confidence), (3,'カンッ',.91))
+        self.assertEqual(box.ocr_metadata['outlined_run']['text'],'3')
+        own = cv2.fillPoly(np.zeros(pixels.shape[:2], np.uint8), [np.int32(box.poly)], 1).astype(bool)
+        anchor = outlined_run.original_anchor(box.ocr_metadata, 0, 0, own.shape)
+        np.testing.assert_array_equal(anchor, np.int32(original.poly))
+        for invalid in (None, [1, 2], [[1, 2]] * 3, [[1, float("nan")]] * 4,
+                        [[-10**30, 3]] * 4, [[{}, 4]] * 4):
+            self.assertIsNone(outlined_run.original_anchor(
+                {'outlined_run': {'polygon': invalid}}, 0, 0, own.shape))
+        self.assertIsNone(outlined_run.strokes(pixels, own, np.zeros_like(own), None))
+        mask = outlined_run.strokes(pixels, own, np.zeros_like(own), anchor)
+        self.assertFalse(mask[:,79].any())
+        self.assertTrue(mask[76, [56,102,148]].all())
+
     def test_nameplate_reads_both_names_and_their_separate_pronunciations(self):
         from PIL import Image
         from tralens.ocr.display_readings import nameplates

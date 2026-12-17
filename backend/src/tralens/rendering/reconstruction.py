@@ -554,7 +554,7 @@ def review_outline(router, req, result, crop, inference, commit, protected, budg
     return req, inference, result
 
 
-def region_backend(backend, crop, mask):
+def region_backend(backend, crop, mask, *, prefer_structure=False):
     """Choose using only surviving pixels immediately around the lettering."""
     if backend is None or backend.config.get('backend') != 'auto':
         return backend
@@ -578,7 +578,8 @@ def region_backend(backend, crop, mask):
         # Prefer structure completion for ink and screen tones. Diffusion is
         # reserved for broad holes amid varied paint without strong contours.
         width = cv2.distanceTransform(binary, cv2.DIST_L2, 3).max()
-        if (width >= 5 and np.median(np.ptp(pixels, axis=1)) >= 20
+        if (not (prefer_structure and 'lama' in models) and width >= 5
+                and np.median(np.ptp(pixels, axis=1)) >= 20
                 and spread >= 32 and edge_fraction < 0.10 and 'sdxl' in models):
             choice = 'sdxl'
     if choice == 'sdxl':

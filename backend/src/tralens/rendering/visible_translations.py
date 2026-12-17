@@ -34,7 +34,7 @@ def display_counts(rows):
 
 
 def composed_status(row):
-    if row.get('cleanup_method') == 'outlined_sound_group':
+    if row.get('cleanup_method') in ('outlined_sound_group', 'outlined_display', 'brush_display', 'painted_display'):
         return 'aggressive'
     if row.get('removal_fallback',{}).get('status')=='removed_and_placed':
         return 'aggressive'

@@ -349,9 +349,28 @@ def derive(rgb, detections, member_ids, probability, *, surface='flat', source_f
                               connected_pixels=int(free.sum()), original_derivation=derivation,
                               window_unchanged=True, source_clearance_discarded=0)
     extra = None
+    shaded = False
     if surface == 'flat' and sign_text and rejected:
         from .sign_cleanup import attached_ink
         extra = attached_ink(pixels, foreground, member, dilate(nonmember, 2), color, sign_text)
+        # A gray panel edge touching the first or last glyph can make a
+        # complete letter look like part of the page-spanning component.
+        if extra is None and color.min() >= 235 and ink.max() <= 55 and len(chosen) >= 2:
+            from .source_support import shaded_strokes
+            extra = shaded_strokes(cv2.cvtColor(pixels,cv2.COLOR_RGB2GRAY), member,
+                                   dilate(nonmember,2), foreground, min(w,h))
+            if extra is not None:
+                # Closing only the narrow strokes reproduces the local paper
+                # on both sides of a pale panel edge, including its antialias.
+                radius = max(2,round(.10 * min(w,h)))
+                paper = cv2.morphologyEx(pixels,cv2.MORPH_CLOSE,np.ones((2*radius+1,)*2,np.uint8))
+                extra &= member & ~erase & (paper.min(axis=2) >= 210) & np.any(paper != pixels,axis=2)
+                if extra.any():
+                    shaded = True
+                    predicted[extra] = paper[extra]
+                    erase |= extra
+                else:
+                    extra = None
         if extra is not None:
             # Keep placement on its already checked layout. Only the extra
             # glyph pixels gain erase permission, up to the border's inner edge.
@@ -367,10 +386,13 @@ def derive(rgb, detections, member_ids, probability, *, surface='flat', source_f
         layout_bounds=bounds, layout_derivation=derivation, layout_expansion_tests=steps,
         local_bounds=[left, top, right, bottom], native_mask='whole residual components, no rectangle erasure',
         uncertainty='machine source-local hypothesis; not semantic certification or recovery of unique hidden art')
-    if extra is not None:
+    if shaded:
+        evidence.update(shaded_ink_pixels=int(extra.sum()), foreground_pixels=int(full_fg.sum()),
+                        erase_pixels=int(full_erase.sum()), native_mask='source plus locally contrasted strokes')
+    elif extra is not None:
         evidence.update(border_attached_ink_pixels=int(extra.sum()),
                         foreground_pixels=int(full_fg.sum()), erase_pixels=int(full_erase.sum()),
                         native_mask='source components plus terminal strokes separated at a straight rule')
     return a.AutomaticPlan(full_fg, full_erase, layout, obstacles,
         background.get('background_rgb'), evidence,
-        restored_pixels=predicted[erase].copy() if surface == 'periodic' else None)
+        restored_pixels=predicted[erase].copy() if surface == 'periodic' or shaded else None)

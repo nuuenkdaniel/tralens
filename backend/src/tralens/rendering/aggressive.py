@@ -996,6 +996,16 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     ladder = [('measured_caption_ink', cap)] * 2
                     evidence['caption_ink_pixels'] = int(cap.sum())
             hollow_inference = None
+            if len(ids) == 1 and probability is not None:
+                mark = geometry.raw[(type(ids[0]).__name__, ids[0])]
+                if mark.get('reason') == 'corroborated_outlined_run':
+                    from ..ocr import outlined_run
+                    anchor = outlined_run.original_anchor(mark.get('ocr_metadata'), x, y, own.shape)
+                    strokes = outlined_run.strokes(crop, own, protected, anchor)
+                    if strokes is not None:
+                        predicted = hollow_inference = strokes
+                        ladder = [('measured_outline_run', strokes)] * 2
+                        evidence = {'policy':'measured_outline_run', 'source_removal_verified':False}
             if probability is not None and all(geometry.raw[(type(m).__name__,m)].get('reason')
                     == 'corroborated_repeated_effect' for m in ids):
                 strokes = source_support.hollow_effect_masks(crop,own,protected,probability[y:b,x:r])
@@ -1617,6 +1627,30 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                               for pad in (2, 3)]
                     hollow_inference = None
                     evidence['isolated_printed_strokes'] = int(core.sum())
+            # Only exchange the existing cleanup and lettering as a pair. If
+            # the target cannot fit inside the original frame, keep the usual
+            # readable layout and its normal Replace Always fallback.
+            if (len(ids)==1 and not row.get('effect_style') and 'readability_floor' in style
+                    and len(row['binding']['text']) <= 40 and handwriting is None
+                    and (backend is None or backend.config.get('backend')=='auto')):
+                label = source_support.paper_label(crop, own, placement_protected)
+                if label is not None:
+                    paper, ink, angle = label
+                    interior = Image.fromarray(np.uint8(paper)*255)
+                    try:
+                        trial, metrics = n.layout(row['binding']['text'],font_data,coverage,interior,
+                            {**style,'rotation':angle,'leading':.04,'outline':0,'fill':[0]*3})
+                    except n.ResourceLimit:
+                        raise
+                    except ValueError:
+                        pass
+                    else:
+                        layer, proof, content = trial, metrics, interior
+                        predicted = ink
+                        ladder = [('framed_paper_label',ink)]*2
+                        hollow_inference = ink
+                        entry['placement_frame'] = 'framed_paper_label'
+                        evidence = {'policy':'framed_paper_label','source_removal_verified':False}
             entry.update(bounds=bounds,layout=proof,mask_evidence=evidence)
             artifacts[f'recovery-{i:03d}-original.png']=Image.fromarray(crop)
             artifacts[f'recovery-{i:03d}-lettering-evidence.png']=Image.fromarray(predicted.astype(np.uint8)*255)
@@ -1660,6 +1694,10 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # surviving speed line so its original white pixels stay sharp.
                 candidate=cv2.inpaint(crop,np.uint8(inference),3,cv2.INPAINT_TELEA)
                 method='local_painted_strokes'
+            if name == 'framed_paper_label':
+                candidate = crop.copy()
+                candidate[mask] = 255
+                method = 'dominant_surface_fill'
             if name == 'measured_caption_ink':
                 # Continue the pale paper through lettering, committing only the measured strokes.
                 surround = p.dilate(mask,4) & ~mask & ~protected
@@ -1745,7 +1783,10 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     candidate[mask] = tone
                     inference, context = mask, None
                     method = 'dominant_surface_fill'
-            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(backend,crop,inference)
+            # Several narrow letters can form a single broad mask after
+            # closing. Preserve shading across the strokes with LaMa if available.
+            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(
+                backend, crop, inference, prefer_structure=bool(entry['mask_evidence'].get('shaded_strokes')))
             req=rec.request(source,row['binding'],job['bounds'],crop,inference,mask,protected,attempt=round_index,
                 model=rec.model_identity(selected.config) if selected else None)
             prefix=f'recovery-{i:03d}-{round_index}'
@@ -1847,7 +1888,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
         if job['best'] is None:continue
         i=job['i'];row=rows[i];entry=row['reconstruction']
         _,candidate,mask,method,chosen,signals=job['best'];x,y,r,b=job['bounds'];layer=job['layer']
-        if (layer is not None and job['handwriting_layout'] is not None
+        if (layer is not None and entry.get('placement_frame') != 'framed_paper_label' and job['handwriting_layout'] is not None
                 and (job['handwriting_core'] is not None or np.any(
                     (np.asarray(layer.getchannel('A'))!=0) & p.dilate(candidate.min(2)<185,2)))):
             if font_resolver is not None:
@@ -2184,7 +2225,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry.update(status='cleanup_candidate_only',reason=entry.get('placement_failure','earlier_output_reserved'),
                 selected_attempt=chosen,method=method,assessment=signals)
             continue
-        if row.get('source_rotation'):
+        if row.get('source_rotation') and entry.get('placement_frame') != 'framed_paper_label':
             paper = ~placement_obstacles(candidate,job['own'])
             if row.get('effect_style') or row.get('lettering_role') == 'shout':
                 from .replacement import painted_panel_limits

@@ -16,6 +16,7 @@ from ..translation.contracts import canonical, strict_json
 
 POLICY = 'weakest_raw_line_native_cleanup_v1'
 DEFAULT_MINIMUM = .70
+LARGE_DISPLAY = 'uncorroborated_source', 'Large display lettering has no reliable original reading.'
 
 
 def pencil_hatching(image, line):
@@ -240,7 +241,7 @@ def original_lettering_reason(unit, target, detections, bounds, page_size, *, re
     if (not (confirmed_display or measured_title) and (right-left) > .34*width and bottom-top > .11*height and len(source) <= 12
             and all(d['confidence'] < .82 for d in detections if d['source_id'] in unit.member_ids)
             and not (verify_crop and verify_crop())):
-        return 'uncorroborated_source', 'Large display lettering has no reliable original reading.'
+        return LARGE_DISPLAY
     return None
 
 

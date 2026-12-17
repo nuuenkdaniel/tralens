@@ -97,6 +97,7 @@ class Contracts(unittest.TestCase):
         painted[:, :, 0] = np.arange(96) * 2
         painted[:, :, 2] = 20
         self.assertEqual(rec.region_backend(router, painted, mask).config['prefill'], 'classical_context')
+        self.assertEqual(rec.region_backend(router, painted, mask, prefer_structure=True).config, models['lama'])
         del models['sdxl']
         self.assertEqual(rec.region_backend(router, painted, mask).config, models['lama'])
         manual = rec.LocalReconstruction(models['lama'])
