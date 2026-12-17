@@ -93,6 +93,13 @@ class CompactRecovery(unittest.TestCase):
         self.assertEqual(''.join(proof['lines']),'Entrance hall')
         self.assertFalse((np.asarray(layer.getchannel('A'))[page[:,:,0]<245]!=0).any())
 
+    def test_numeric_separators_inside_amounts_versions_and_times(self):
+        from tralens.rendering.compact_lettering import splits_word
+        for left, right in [('2,','500'), ('3.','14'), ('12:','45')]:
+            self.assertTrue(splits_word(left, right))
+        self.assertFalse(splits_word('3. ', '14'))
+        self.assertFalse(splits_word('Hundreds,', 'then'))
+
     def test_trailing_interruption_mark_stays_attached_to_its_word(self):
         from tralens.rendering.compact_lettering import splits_word
         self.assertTrue(splits_word('dependency','—'))

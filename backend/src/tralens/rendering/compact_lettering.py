@@ -45,6 +45,9 @@ def splits_word(left, right):
     # Possessives and contractions are still one word across an apostrophe.
     if not left or not right:
         return False
+    # Separators inside a quantity, price or version are not word boundaries.
+    if len(left) >= 2 and left[-2].isdigit() and left[-1] in ',.:' and right[0].isdigit():
+        return True
     return (left[-1].isalnum() and right in ('—','–')
             or (left[-1].isalnum() or left[-1] in "'’") and right[0].isalnum()
             or left[-1].isalnum() and right[:1] in "'’" and right[1:2].isalnum())
@@ -240,6 +243,22 @@ def on_source_paper(clean, blocked, bounds, shaped, options, size, angle, *, com
             return candidate, (int(xx[index])+x0, int(yy[index])+y0), scale
 
 
+def condense(text, font_data, frame, blocked, style, clean):
+    """Last resort for a full strip between other lines. Never lower the reader floor."""
+    # Keep explicit line breaks if any condensed layout can preserve them.
+    # Reflow a paragraph only after exhausting those possibilities.
+    for label in dict.fromkeys((text, text.replace('\n', ' '))):
+        for scale in ((.82, .70) if label == text else (1., .82, .70)):
+            try:
+                result = fit(label, font_data, frame, blocked, style, clean, width_scale=scale)
+            except NoLetteringRoom:
+                continue
+            proof = result[-1]
+            proof.update(original_text=text, horizontal_scale=scale, reflowed=label != text)
+            return result
+    raise NoLetteringRoom('no unoccupied local rectangle for compact lettering')
+
+
 def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
     left,top,right,bottom = bounds
     full_h,full_w = blocked.shape
@@ -262,8 +281,11 @@ def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
             xy,(w,h),origin,shaped,options,proof = fit(text,font_data,frame,blocked[roi],style,clean[roi])
             break
         except NoLetteringRoom:
-            if limit == limits[-1]:
+            if limit != limits[-1]:
+                continue
+            if 'readability_floor' not in style:
                 raise
+            xy,(w,h),origin,shaped,options,proof = condense(text, font_data, frame, blocked[roi], style, clean[roi])
     xy = (xy[0]+sx,xy[1]+sy)
     x,y = xy
     displaced = x+w <= left or x >= right or y+h <= top or y >= bottom
@@ -275,6 +297,13 @@ def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
     broken = any(splits_word(a, b) for a, b in zip(proof['lines'], proof['lines'][1:]))
     compact_label = (style.get('overlapping_printed_label') and not angle
                      and re.fullmatch(r"[A-Za-z][A-Za-z'-]*(?: [A-Za-z][A-Za-z'-]*){1,3}[.?!]?",text))
+    if ('readability_floor' in style and not angle and not compact_label and len(proof['lines']) >= 2):
+        from .balloon_paragraph import paragraph
+        fitted = paragraph(clean, blocked, bounds, (x,y,w,h), text, options['font'], proof['size'],
+                           broken=broken or displaced,
+                           prior=None if 'horizontal_scale' in proof else (origin, shaped, options))
+        if fitted:
+            return fitted
     if 'readability_floor' in style and (compact_label or broken or ((displaced or spilling) and len(proof['lines']) >= 2)
                                          or (angle and len(proof['lines']) == 1)):
         breaks = [] if broken else [proof['lines']]
@@ -314,6 +343,9 @@ def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
                              placement_policy='source_balloon_paper', ink_bounds=layer.getchannel('A').getbbox())
                 return layer, proof
     draw_width = w
+    if proof.get('horizontal_scale', 1.) != 1.:
+        box = ImageDraw.Draw(Image.new('L',(1,1))).multiline_textbbox((0,0),shaped,**options)
+        draw_width = math.ceil(box[2])-math.floor(box[0])
     if broken and not angle and 'readability_floor' in style and len(text) <= 100:
         # Dense forms may have a strip beside the source outside the balloon paper.
         # Keep the font height and protect the full outlined glyph rectangle.

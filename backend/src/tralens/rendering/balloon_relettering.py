@@ -22,7 +22,7 @@ def _broken_word(row):
     layout = row.get('layout', {})
     lines = layout.get('lines', [])
     target = (row.get('binding') or {}).get('text', '')
-    return (row.get('status') == 'automatic_composed' and len(lines) >= 3
+    return (row.get('status') == 'automatic_composed' and len(lines) >= 2
             and not (row.get('source_rotation') or row.get('effect_style') or layout.get('source_rotation')
                      or layout.get('quarter_turn_clockwise') or layout.get('printed_rotation')
                      or layout.get('resolved_style', {}).get('rotation'))
@@ -84,7 +84,7 @@ def _fit(room, labels, floor, ceiling, anchor):
         return size, placements
 
 
-def _owned_tile(row, rows, artifacts, indices, text):
+def _committed_tile(row, artifacts, indices):
     old = _bounds(row['layout'])
     if not old:
         return None
@@ -105,17 +105,42 @@ def _owned_tile(row, rows, artifacts, indices, text):
         return None
     if old != tuple(v+d for v,d in zip(tile_box,(bx,by,bx,by))):
         return None
+    return old, np.asarray(layer.crop(tile_box))
+
+
+def _owned_tile(row, rows, artifacts, indices, text):
+    # Two tight rectangles may overlap at transparent corners. Require
+    # disjoint glyphs and account for every visible pixel before moving either.
+    result = _committed_tile(row, artifacts, indices)
+    if not result:
+        return None
+    old, tile = result
+    left, top, right, bottom = old
+    expected = tile.copy()
     for other in rows:
         if other is row:
             continue
         bounds = _bounds(other.get('layout', {}))
-        if bounds and max(bounds[0],left)<min(bounds[2],right) and max(bounds[1],top)<min(bounds[3],bottom):
+        if not bounds:
+            continue
+        l, t, r, b = bounds
+        x0, y0, x1, y1 = max(l, left), max(t, top), min(r, right), min(b, bottom)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        neighbor = _committed_tile(other, artifacts, indices)
+        if not neighbor:
             return None
-    tile = np.asarray(layer.crop(tile_box))
+        part = neighbor[1][y0-t:y1-t, x0-l:x1-l]
+        section = expected[y0-top:y1-top, x0-left:x1-left]
+        ink = part[:,:,3] != 0
+        if section[ink, 3].any():
+            return None
+        section[ink] = part[ink]
     old_pixels = np.asarray(text.crop(old))
     old_support = tile[:,:,3] != 0
-    if (not np.array_equal(old_pixels[:,:,3],tile[:,:,3])
-            or not np.array_equal(old_pixels[old_support],tile[old_support])):
+    known = expected[:,:,3] != 0
+    if (not np.array_equal(old_pixels[:,:,3], expected[:,:,3])
+            or not np.array_equal(old_pixels[known], expected[known])):
         return None
     return old, old_support, tile[tile[:,:,3] >= 128,:3]
 

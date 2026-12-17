@@ -373,7 +373,7 @@ def implementation_hash():
         'replacement_confidence.py', 'layout_enclosures.py', 'localized_strokes.py',
         'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py',
         'outlined_sound_cleanup.py', 'display_strokes.py', 'table_cells.py', 'compact_lettering.py',
-        'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py',
+        'balloon_paragraph.py', 'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py',
         '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py',
         '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py',
         '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py',

@@ -88,6 +88,22 @@ class WholeBalloonLetteringTests(unittest.TestCase):
         self.assertNotIn('relettered_original',self.rows[1])
         np.testing.assert_array_equal(self.layout,np.asarray(self.text.getchannel('A')) != 0)
 
+    def test_split_word_shares_only_transparent_corners_with_the_next_line(self):
+        self.rows[0]['layout']['lines'] = ['Arri', 'vals']
+        ImageDraw.Draw(self.clean).rectangle((118,46,127,191), fill='white')
+        neighbor = Image.new('RGBA', self.page.size)
+        ImageDraw.Draw(neighbor).rectangle((98,108,161,118), fill='black')
+        self.text.alpha_composite(neighbor)
+        self.layout |= np.asarray(neighbor.getchannel('A')) != 0
+        self.rows[1] = dict(unit_id='b', status='automatic_composed',
+            binding={'member_ids':[2], 'text':'Mira'},
+            reconstruction={'bounds':[0,0,*self.page.size]},
+            layout={'ink_bounds':[98,108,162,119], 'size':32, 'lines':['Mira']})
+        self.artifacts['recovery-001-text.png'] = neighbor
+        self.assertEqual(self.place(), 1)
+        self.assertEqual([r['layout']['lines'] for r in self.rows], [['Arrivals'], ['Mira']])
+        np.testing.assert_array_equal(self.layout, np.asarray(self.text.getchannel('A')) != 0)
+
     def test_unknown_or_touching_ink_preserved(self):
         for scenario in ('unconfirmed','crossing','overlapping','sequence','unknown_alpha','overpaint','missing_tile','rotation'):
             with self.subTest(scenario=scenario):

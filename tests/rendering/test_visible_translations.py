@@ -302,6 +302,32 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(proof['lines'],[target])
         self.assertFalse((np.asarray(layer.getchannel('A')).astype(bool) & blocked).any())
 
+    def test_only_last_resort_reflows_a_crowded_credit_strip(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering import compact_lettering as c
+
+        font = ImageFont.truetype(BytesIO(self.font), 24)
+        target = 'Artwork by a friend\nPrinted in Europe'
+        width = round(font.getlength(target.replace('\n',' ')) * .87)
+        page = np.full((140,width,3),210,np.uint8)
+        blocked = np.ones(page.shape[:2],bool)
+        blocked[55:85] = False
+        style = {'min_size':24, 'readability_floor':24}
+        bounds = (10,55,width-10,85)
+        for text in (target, target.replace('\n',' ')):
+            layer, proof = c.letters(page,bounds,blocked,text,self.font,style)
+            self.assertEqual(proof['original_text'],text)
+            self.assertEqual(proof['draw_text'],text.replace('\n',' '))
+            self.assertEqual(proof['reflowed'],'\n' in text)
+            self.assertEqual(proof['size'],24)
+            self.assertGreaterEqual(proof['horizontal_scale'],.70)
+            self.assertFalse(np.asarray(layer.getchannel('A'))[blocked].any())
+        with self.assertRaises(c.NoLetteringRoom):
+            c.letters(page,bounds,np.ones_like(blocked),target,self.font,style)
+        _, proof = c.letters(page,bounds,np.zeros_like(blocked),target,self.font,style)
+        self.assertEqual(proof['draw_text'],target)
+
     def test_cleanplate_preserves_crossing_rules_without_joining_unrelated_ends(self):
         for color in ((249,249,249),(216,239,218)):
             paper=np.full((72,116,3),color,np.uint8)
