@@ -572,6 +572,14 @@ def split_touching_glyph(crop,guard,glyph,rules):
     return kept | (guard & p.dilate(bridge,1))
 
 
+def detached_from_paper(plate, removal, ink):
+    """A white balloon was cleaned, but the new lettering landed on artwork."""
+    if not removal.any() or not ink.any() or (removal & ink).any():
+        return False
+    return (np.mean(plate[removal].min(axis=1) >= 245) >= .8
+            and np.mean(plate[ink].min(axis=1) < 245) > .5)
+
+
 def placement_obstacles(crop, own):
     """Expand onto connected paper around the text, keeping panel lines and art clear."""
     paper = crop.min(axis=2) >= 240
@@ -2224,6 +2232,13 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             # rejected after visual trials showed copied/hallucinated lettering.
             entry.update(status='cleanup_candidate_only',reason=entry.get('placement_failure','earlier_output_reserved'),
                 selected_attempt=chosen,method=method,assessment=signals)
+            continue
+        if (entry.get('placement_frame') == 'readable_overflow' and not row.get('effect_style')
+                and detached_from_paper(candidate, mask, local_alpha)):
+            # The crop only had room above or beside the source. Let the
+            # full-page visibility pass try its wider, centered placement.
+            entry.update(status='cleanup_candidate_only', reason='detached_from_paper',
+                         selected_attempt=chosen, method=method, assessment=signals)
             continue
         if row.get('source_rotation') and entry.get('placement_frame') != 'framed_paper_label':
             paper = ~placement_obstacles(candidate,job['own'])

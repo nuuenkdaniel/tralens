@@ -10,6 +10,19 @@ from .font_fixture import synthetic_font
 
 
 class CompactRecovery(unittest.TestCase):
+    def test_overflow_off_white_paper_can_retry_without_displacing_artwork(self):
+        plate = np.full((80, 120, 3), 255, np.uint8)
+        removal = np.zeros(plate.shape[:2], bool)
+        removal[45:72, 36:85] = True
+        ink = np.zeros_like(removal)
+        ink[4:32, 7:110] = True
+        self.assertFalse(aggressive.detached_from_paper(plate, removal, ink))
+        plate[:35] = (96, 156, 124)
+        self.assertTrue(aggressive.detached_from_paper(plate, removal, ink))
+        self.assertFalse(aggressive.detached_from_paper(plate, removal, ink | removal))
+        plate[removal] = (96, 156, 124)
+        self.assertFalse(aggressive.detached_from_paper(plate, removal, ink))
+
     def test_dialogue_contrast_uses_background_under_the_ink(self):
         tile = Image.new('RGBA',(50,30))
         draw = ImageDraw.Draw(tile)
