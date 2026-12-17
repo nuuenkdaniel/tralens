@@ -68,6 +68,10 @@ def regions(records, detections):
             if card['role']+''.join(card['names']) == reading['text']:
                 row['name_readings'] = card['kana']
         for member in members:
+            hint = (member.get('ocr_metadata') or {}).get('frontier_fragments')
+            if (isinstance(hint, dict) and hint.get('ids') == list(unit['member_ids'])
+                    and isinstance(hint.get('reading'), str)):
+                row['combined_crop_reading'] = hint['reading']
             if forum:=(member.get('ocr_metadata') or {}).get('forum_post'):
                 row['forum_post']=forum
             if note:=(member.get('ocr_metadata') or {}).get('repeated_printed_line'):
@@ -295,6 +299,17 @@ def needs_detail(row, decision):
     readings = row.get('conflicting_readings')
     source = ''.join(decision['source'].split())
     english = ''.join(decision['english'].split())
+    # Enlarging one already identified Latin label out of context can turn
+    # existing lettering into a spurious translation (especially drawn SFX).
+    # Still review mixed scripts, uncertain crops and short ambiguous marks.
+    if decision.get('category') == 'already_english' and not readings:
+        ocr = row['ocr']
+        if (not any(pattern.search(source + ocr) for pattern in (HAN,HANGUL,KANA))
+                and len(re.findall('[a-zA-Z]', source)) >= 3):
+            def letters(value):
+                return ''.join(c for c in unicodedata.normalize('NFKC', value) if c.isalnum()).casefold()
+            if letters(ocr) == letters(source):
+                return False
     echo = english == source and any(pattern.search(source) for pattern in (HAN,HANGUL,KANA))
     return not english or echo or (bool(readings) and decision['source'] not in [row['ocr'], *readings])
 

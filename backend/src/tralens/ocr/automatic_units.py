@@ -261,7 +261,7 @@ def join_stuttered_onsets(groups, pixels, excluded, marked=None):
     return result
 
 
-def join_shared_balloon(groups, pixels, detections, excluded):
+def join_shared_balloon(groups, pixels, detections, excluded, *, region_ids=None):
     """Read adjacent vertical passages sharing one enclosed sheet of white paper."""
     def suffix(group):
         return len(group.group)==1 and re.fullmatch(r'し(?:て(?:た|いた|いる|る)|ました|ません|なかった|ないで(?:ください)?)[。！？…]*',group.group[0].text)
@@ -283,7 +283,7 @@ def join_shared_balloon(groups, pixels, detections, excluded):
                   and all(b.box_id not in excluded for b in g.group)]
     original_candidates = set(candidates)
     candidates.extend(g for g in groups if g not in original_candidates and g.direction=='vertical'
-                      and g.method=='geometry_fallback' and len(g.group)==1
+                      and g.method in ('geometry_fallback','region_geometry') and len(g.group)==1
                       and g.group[0].box_id not in excluded and 2<=len(g.group[0].text)<=12)
     if len(candidates) < 2 or pixels.shape[0]*pixels.shape[1]>8_000_000:
         return groups
@@ -312,6 +312,20 @@ def join_shared_balloon(groups, pixels, detections, excluded):
                     and max(pitch)<1.40*min(pitch) and max(widths)<1.5*scale
                     and max(v.bbox[1] for v in boxes)-min(v.bbox[1] for v in boxes)<.48*scale
                     and all(v.bbox[3]-v.bbox[1]>1.7*scale for v in boxes))
+            # A detector can separate the final column of one regularly
+            # typeset paragraph. Require the same detected region, consistent
+            # pitch, and a closed, uninterrupted paper surface below.
+            if (region_ids and right.method == left.method == 'region_geometry'
+                    and 2 <= len(right.group) <= 5 and len(left.group) == 1
+                    and len({region_ids.get(v.box_id) for v in boxes}) == 1
+                    and boxes[0].box_id in region_ids
+                    and all(v.confidence >= .90 and len(v.text) >= 3 for v in boxes)
+                    and not re.search(r'[。！？!?…]$',right.group[-1].text)
+                    and .80*scale < min(pitch) <= max(pitch) < 1.55*scale
+                    and max(pitch) < 1.20*min(pitch) and max(widths) < 1.35*scale
+                    and max(v.bbox[1] for v in boxes)-min(v.bbox[1] for v in boxes) < .32*scale
+                    and all(v.bbox[3]-v.bbox[1] > 2.5*scale for v in boxes)):
+                aligned = True
             if not aligned and (right not in original_candidates or left not in original_candidates):
                 continue
             attached = (suffix(left) and len(right.group)>=2 and -scale*.45<rhs-lhs<scale*.7
@@ -1089,6 +1103,71 @@ def group_slanted_caption_rows(groups):
     return output
 
 
+def join_reviewed_fragments(groups, ordered, annotations, owners):
+    """Reapply vision hints only to whole proposals that still have the same owner."""
+    for raw, _ in ordered:
+        if 'frontier_fragments' not in raw.metadata_json:
+            continue
+        hint = json.loads(raw.metadata_json).get('frontier_fragments')
+        if not isinstance(hint, dict) or not isinstance(hint.get('reading'), str) or not hint['reading'].strip():
+            continue
+        ids = hint.get('ids')
+        if (not isinstance(ids, list) or not 2 <= len(ids) <= 12 or ids[0] != raw.source_id
+                or any(type(k) not in (int, str) for k in ids) or len(set(ids)) != len(ids)
+                or set(ids).intersection(annotations) or set(ids).intersection(annotations.values())
+                or len({owners[k] for k in ids if k in owners}) > 1):
+            continue
+        matched = [g for g in groups if any(box.box_id in ids for box in g.group)]
+        if (len(matched) < 2 or any(g.method not in ('geometry_fallback', 'mixed', 'region_geometry',
+                                                      'horizontal_ideographs') for g in matched)):
+            continue
+        boxes = {b.box_id: b for g in matched for b in g.group}
+        if set(boxes) != set(ids):
+            continue
+        position = groups.index(matched[0])
+        groups = [g for g in groups if g not in matched]
+        main = max(matched, key=lambda g: sum(len(b.text) for b in g.group))
+        direction = main.direction if main.direction != 'unknown' else 'horizontal'
+        groups.insert(position, Text_Group([boxes[i] for i in ids], method='frontier_fragments', direction=direction))
+    return groups
+
+
+def join_interleaved_rows(groups, pixels, owners):
+    """Recover a skipped middle row only within an otherwise aligned paragraph."""
+    candidates = [g for g in groups if g.direction == 'horizontal'
+                  and g.method in ('geometry_fallback', 'region_geometry', 'mixed')]
+    singles = [g for g in candidates if len(g.group) == 1]
+    result = list(groups)
+    for block in candidates:
+        if not singles or not 2 <= len(block.group) <= 5:
+            continue
+        left = min(b.bbox[0] for b in block.group)
+        top = min(b.bbox[1] for b in block.group)
+        right = max(b.bbox[2] for b in block.group)
+        bottom = max(b.bbox[3] for b in block.group)
+        middle = [g for g in singles for b in g.group
+                  if top < b.bbox[1] < b.bbox[3] < bottom and b.bbox[0] < right and b.bbox[2] > left]
+        if not 1 <= len(middle) <= 2:
+            continue
+        lines = sorted([*block.group, *(g.group[0] for g in middle)], key=lambda b:b.bbox[1])
+        if len({owners.get(b.box_id) for b in lines}) != 1 or len({b.text for b in lines}) != len(lines):
+            continue
+        heights = [b.bbox[3]-b.bbox[1] for b in lines]
+        size = min(heights)
+        if (size < 8 or max(heights) > 1.35*size or any(
+                max(b.bbox[0]-left, right-b.bbox[2]) > .55*size or b.bbox[2]-b.bbox[0] < 3*size
+                for b in lines)):
+            continue
+        if any(not -.3*size <= b.bbox[1]-a.bbox[3] <= .55*size or horizontal_rule_between(a,b,pixels)
+               for a,b in zip(lines,lines[1:])):
+            continue
+        result[result.index(block)] = Text_Group(lines, method='interleaved_rows', direction='horizontal')
+        for group in middle:
+            result.remove(group)
+            singles.remove(group)
+    return result
+
+
 def join_chinese_inline(groups, pixels):
     """Join enlarged Han initials/finals touching the rest of a horizontal caption."""
     left_to_right = sorted(groups, key=lambda g: g.group[0].bbox[0])
@@ -1194,13 +1273,21 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                      | {i for i, text in beats.items() if frequencies[text] >= 4}
                      | {raw.source_id for raw,_ in ordered if raw.reason in ('confirmed_trailing_kana','confirmed_handwritten_line','corroborated_repeated_effect','corroborated_printed_twin','corroborated_mask_line','corroborated_native_line')})
     independent_rows = credit_rows | separate_rows
+    nameplates = []
+    if source_language == 'ja' and policy == POLICY:
+        from .display_readings import nameplate_parts
+        nameplates = list(nameplate_parts(boxes))
+    name_ruby = {(ruby.box_id, name.box_id) for _, names, readings, _ in nameplates
+                 for ruby, name in zip(readings, names)}
     slanted_pairs = []
     for child, child_box in ordered:
         options, rejected_options, evidence_rows = [], [], []
         for parent, parent_box in ordered:
             if child.source_id in independent_rows or parent.source_id in independent_rows:
                 continue
-            if child.source_id == parent.source_id or not _annotation_geometry(child_box, parent_box):
+            if child.source_id == parent.source_id or (
+                    (child.source_id, parent.source_id) not in name_ruby and
+                    not _annotation_geometry(child_box, parent_box)):
                 continue
             if (policy==POLICY and source_language=='ja' and same_pitch_slanted_columns(child_box,parent_box)):
                 if not foreground_for(child.source_id,parent.source_id).boundary_between(child_box,parent_box,
@@ -1458,6 +1545,7 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
     if regroup_companions:
         groups,companion_regroupings,companion_rejections = _regroup_companions(
             groups,regions,by_id,glyphs,ink,annotations,detections,relationships,single_context)
+    owners = {key:regions[index][0] for key, (_, _, index) in by_id.items() if index in regions}
     if not unassigned:
         handwriting = {}
         for group in groups:
@@ -1479,7 +1567,7 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
         marked = {d.source_id for d in detections if 'printed_onset' in d.metadata_json}
         if marked:
             groups=join_stuttered_onsets(groups,bgr,excluded,marked)
-        groups=join_shared_balloon(groups,bgr,detections,excluded)
+        groups=join_shared_balloon(groups,bgr,detections,excluded,region_ids=owners)
         groups=join_terminal_marks(groups,bgr,detections,regions,by_id,excluded)
         groups=stacked_vertical_clauses(groups,bgr,detections,regions,by_id,excluded)
         clause_parents = {child: tuple(row["parent_id"] for row in rows
@@ -1584,6 +1672,25 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
         independent.insert(position,Text_Group([by_id[child][1]],method='singleton',direction='horizontal'))
     if source_language in ('ja','zh'):
         independent = join_ordinal_prefixes(independent)
+    independent = join_interleaved_rows(independent, bgr, owners)
+    # A split personal name can share its role column. Keep both readings
+    # attached so neither a given name nor its gloss survives the translation.
+    for role, names, readings, _ in nameplates:
+        if any(annotations.get(r.box_id) != n.box_id for r, n in zip(readings, names)):
+            continue
+        ids = {box.box_id for box in (role, *names)}
+        if len({owners[i] for i in ids if i in owners}) > 1:
+            continue
+        matched = [g for g in independent if any(b.box_id in ids for b in g.group)]
+        if {box.box_id for g in matched for box in g.group} != ids:
+            continue
+        first, second = names
+        gap = bgr[first.bbox[3]+1:second.bbox[1],first.bbox[0]:first.bbox[2]]
+        if gap.size and np.mean(gap.min(2) > 232) >= .96:
+            independent[independent.index(matched[0])] = Text_Group(
+                [role, *names], method='vertical_nameplate', direction='vertical')
+            independent = [g for g in independent if g not in matched[1:]]
+    independent = join_reviewed_fragments(independent, ordered, annotations, owners)
     proposals = []
     for group in independent:
         main_ids = tuple(box.box_id for box in group.group)

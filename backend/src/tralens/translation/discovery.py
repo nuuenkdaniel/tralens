@@ -52,8 +52,9 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
             schema['properties']['reread'] = {'type':'array','items':{'type':'object','properties':props,
                 'required':list(props),'additionalProperties':False}}
             schema['required'].append('reread')
+            scripts = 'Hangul or Hanja' if language == 'Korean' else language
             prompt += (f' The last image magnifies exact detector boxes that had no OCR reading. '
-                       f'For reread, return the ID and exact visible {language} characters only when '
+                       f'For reread, return the ID and exact visible {scripts} characters only when '
                        'the crop clearly contains lettering. Ignore the margin around each crop. '
                        'Omit drawings, motion lines, illegible marks, and text belonging to another box. '
                        'Keep these targets out of the regions list.')
@@ -92,9 +93,17 @@ def _overlapping_label(blank, original):
             or other.paddle_confidence>=.85):
         return None
     x,y,u,v = other.bbox
-    overlap = (min(r,u)-max(l,x)+1)*(min(b,v)-max(t,y)+1)
-    if overlap < .45*max((r-l+1)*(b-t+1),(u-x+1)*(v-y+1)):
-        return None
+    dx, dy = min(r,u)-max(l,x)+1, min(b,v)-max(t,y)+1
+    w, h, ow, oh = r-l+1, b-t+1, u-x+1, v-y+1
+    if dx*dy < .45*max(w*h,ow*oh):
+        # Stylized lettering can be cut into overlapping ends of the same
+        # line. Require matching axes and a shared strip, not a corner.
+        def aligned(width, height, other_width, other_height, across, along):
+            return (max(width,other_width) < min(height,other_height)
+                    and across >= .65*min(width,other_width)
+                    and along >= .2*min(height,other_height))
+        if not (aligned(w,h,ow,oh,dx,dy) or aligned(h,w,oh,ow,dy,dx)):
+            return None
     bounds = min(x,l),min(y,t),max(u,r),max(v,b)
     l,t,r,b = bounds
     if any(box is not blank and box is not other and min(box.bbox[2],r)>=max(l,box.bbox[0])

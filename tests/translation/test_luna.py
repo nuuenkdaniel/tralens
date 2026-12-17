@@ -16,6 +16,18 @@ class LunaTests(unittest.TestCase):
     def flow(self, **kwargs):
         return self.f.run_flow(model=luna.MODEL, run_local_model=True, max_attempts=1, **kwargs)
 
+    def test_identified_latin_lettering_needs_no_isolated_rewrite(self):
+        def review(ocr, source, **extra):
+            decision = dict(source=source, english='', category='already_english')
+            return luna.needs_detail(dict(ocr=ocr, **extra), decision)
+        self.assertFalse(review('ZOOoM', 'ZOOOM!!'))
+        self.assertFalse(review('Jane Doe · A. Smith', 'Jane Doe * A. Smith'))
+        self.assertTrue(review('ZOOoM','BOOM!'))
+        self.assertTrue(review('Zoom','Zoom',conflicting_readings=['Zoon']))
+        self.assertTrue(review('LS','ls'))
+        for mixed in ('Open の', 'Open 门', 'Open 문'):
+            self.assertTrue(review(mixed, mixed))
+
     def test_overlapping_marks_need_an_independently_read_character(self):
         self.assertTrue(luna.supported_mark('ㅋㅋ', ['ᄏᄏ']))
         self.assertFalse(luna.supported_mark('ㅋㅋ', ['ㅎㅎ']))
@@ -205,6 +217,25 @@ class LunaTests(unittest.TestCase):
         self.assertIsNone(discovery._overlapping_label(blank,[blank,weak,rect(3,36,'口',1)]))
         weak.paddle_confidence=.96
         self.assertIsNone(discovery._overlapping_label(blank,[blank,weak]))
+
+    def test_overlapping_ends_of_one_word_can_share_a_visual_reread(self):
+        from tralens.ocr.types import Text_Box
+        from tralens.translation.discovery import _overlapping_label
+
+        for vertical in (False, True):
+            def box(identity, x, y, width, height, text):
+                points = [(x,y),(x+width,y),(x+width,y+height),(x,y+height)]
+                if vertical:
+                    points = [(b,a) for a,b in points]
+                result = Text_Box(identity,.4,points,text)
+                result.reason = 'neighbor_overlap'
+                return result
+            line = box(1,10,10,100,32,'さら')
+            end = box(2,95,12,50,30,'')
+            expected = (10,10,42,145) if vertical else (10,10,145,42)
+            self.assertEqual(_overlapping_label(end,[line,end]),(line,expected))
+            for separate in (box(2,107,12,50,30,''),box(2,95,32,50,30,''),box(2,92,12,20,56,'')):
+                self.assertIsNone(_overlapping_label(separate,[line,separate]))
 
     def test_repeated_beats_can_share_a_corner_but_not_a_center_or_another_word(self):
         from types import SimpleNamespace

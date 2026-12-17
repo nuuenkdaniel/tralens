@@ -431,6 +431,23 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                         discovery_result['repeated_check'] = {'error':str(error)[:512]}
                     assert_source()
+                if luna_mode == 'reviewed' and state['attempts']+1 < max_attempts:
+                    from . import fragment_review
+                    batch = next(iter(getattr(engine,'automatic_unit_proposals',())),None)
+                    groups = fragment_review.clusters(batch) if batch else []
+                    if groups:
+                        if cancelled():
+                            raise KeyboardInterrupt('cancelled before fragment review')
+                        assert_source()
+                        state['attempts'] += 1
+                        persist()
+                        try:
+                            hints = fragment_review.read(groups,image,model,timeout,style.source_language)
+                            assert_source()
+                            discovery_result['joins'] = fragment_review.apply(engine,image,hints)
+                        except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+                            discovery_result['fragment_error'] = str(error)[:512]
+                        assert_source()
             if ocr_refine is not None:
                 ocr_refine(engine, output=output)
             if source_localization:

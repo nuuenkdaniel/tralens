@@ -366,12 +366,9 @@ def colored_word(image, boxes, reader):
         return [merged if v is first else v for v in boxes if v is first or v not in members]
 
 
-def nameplates(image, boxes, reader):
-    """Read a role and a name when two vertical name parts each carry printed kana."""
+def nameplate_parts(boxes):
+    """Match a title and two vertically stacked names with individual phonetic readings."""
     import re
-    from .masked_lines import corrected
-
-    result = list(boxes)
     for role in boxes:
         if not (role.confidence>=.9 and re.fullmatch(r'[ぁ-ゖァ-ヺ一-鿿々]{2,16}(?:長|員|主任|監督|代表|顧問|主将|担当)',role.text)):
             continue
@@ -379,7 +376,7 @@ def nameplates(image, boxes, reader):
         w = r-x
         if not (12<=w<=110 and 2.3*w<b-y<12*w):
             continue
-        names = sorted((v for v in result if v is not role and v.confidence>=.85
+        names = sorted((v for v in boxes if v is not role and v.confidence>=.85
                         and re.fullmatch(r'[一-鿿々]{1,4}',v.text) and .6*w<=v.bbox[2]-v.bbox[0]<=1.4*w
                         and .55*w<x-v.bbox[0]<2.2*w and y-.4*w<v.bbox[1]<v.bbox[3]<=b+.3*w),
                        key=lambda v:v.bbox[1])
@@ -389,7 +386,7 @@ def nameplates(image, boxes, reader):
         annotations = []
         for name in names:
             l,t,right,end = name.bbox
-            furigana = [v for v in result if re.fullmatch(r'[ぁ-ゖァ-ヺー]{1,10}',v.text) and
+            furigana = [v for v in boxes if re.fullmatch(r'[ぁ-ゖァ-ヺー]{1,10}',v.text) and
                         .18*w<=v.bbox[2]-v.bbox[0]<=.8*w and right-.45*w<=v.bbox[0]<right+.25*w and
                         abs(v.bbox[1]-t)<.4*w and abs(v.bbox[3]-end)<.4*w]
             if len(furigana)==1:
@@ -399,10 +396,24 @@ def nameplates(image, boxes, reader):
         parts = [role,*names,*annotations]
         left,top = min(v.bbox[0] for v in parts),min(v.bbox[1] for v in parts)
         right,bottom = max(v.bbox[2] for v in parts),max(v.bbox[3] for v in parts)
-        rect=(left,top,right+1,bottom+1)
-        if any(v not in parts and v.bbox[0]<right and v.bbox[2]>left and v.bbox[1]<bottom
-               and v.bbox[3]>top for v in result):
+        ids = {box.box_id for box in parts}
+        if len(ids) != len(parts) or any(v.box_id not in ids and v.bbox[0]<right and v.bbox[2]>left and v.bbox[1]<bottom
+               and v.bbox[3]>top for v in boxes):
             continue
+        yield role, names, annotations, (left, top, right, bottom)
+
+
+def nameplates(image, boxes, reader):
+    """Read a role and a name when two vertical name parts each carry printed kana."""
+    import re
+    from .masked_lines import corrected
+
+    result = list(boxes)
+    for role, names, annotations, (left, top, right, bottom) in nameplate_parts(boxes):
+        parts = [role, *names, *annotations]
+        if any(part not in result for part in parts):
+            continue
+        rect = left, top, right+1, bottom+1
         expected = role.text + ''.join(v.text for v in names)
         def padded(bounds, pad):
             a,t,z,b=bounds
