@@ -41,6 +41,11 @@ def regions(records, detections):
             if evidence.get('hayai') == evidence.get('paddle') == reading['text']:
                 right = max(right, evidence.get('right', right))
         row = dict(id=len(rows), ocr=reading['text'], box=[min(xs), min(ys), right, max(ys)])
+        if ({'main_columns_with_corroborated_side_reading','small_reading_at_leading_kanji'}.intersection(unit.get('lexical_reasons', ()))
+                and len(members) > len(unit.get('order', ()))):
+            row['side_reading'] = True
+        if 'printed_reference_mark' in unit.get('lexical_reasons', ()):
+            row['printed_reference_mark'] = True
         if len(members)==1:
             metadata=members[0].get('ocr_metadata') or {}
             if metadata.get('tab_strip',{}).get('extended'):
@@ -57,10 +62,16 @@ def regions(records, detections):
             row['label_title'] = members[0]['text']
         if len(members)==1 and (members[0].get('ocr_metadata') or {}).get('colored_word',{}).get('reading')==reading['text']:
             row['cover_title'] = True
+        if len(members)==1 and (title := (members[0].get('ocr_metadata') or {}).get('painted_title')):
+            row.update(cover_title=True, title_paint=title['paint'])
         if len(members)==1 and (card := (members[0].get('ocr_metadata') or {}).get('nameplate')):
             if card['role']+''.join(card['names']) == reading['text']:
                 row['name_readings'] = card['kana']
         for member in members:
+            hint = (member.get('ocr_metadata') or {}).get('frontier_fragments')
+            if (isinstance(hint, dict) and hint.get('ids') == list(unit['member_ids'])
+                    and isinstance(hint.get('reading'), str)):
+                row['combined_crop_reading'] = hint['reading']
             if forum:=(member.get('ocr_metadata') or {}).get('forum_post'):
                 row['forum_post']=forum
             if note:=(member.get('ocr_metadata') or {}).get('repeated_printed_line'):
@@ -86,7 +97,10 @@ def crop_sheet(target, rows):
     for i, row in enumerate(rows):
         x, y, right, bottom = row['box']
         crop = target.crop((max(0,x-4), max(0,y-4), min(target.width,right+5), min(target.height,bottom+5)))
-        if row.get('conflicting_readings'):
+        if paint := row.get('title_paint'):
+            from ..ocr.painted_titles import isolated
+            crop = isolated(target.crop((x,y,right+1,bottom+1)),paint)
+        if row.get('conflicting_readings') or row.get('read_address_from_ink') or row.get('magnify'):
             scale = min(4, 250/crop.width, 196/crop.height)
             crop = crop.resize((max(1,round(crop.width*scale)), max(1,round(crop.height*scale))), Image.Resampling.LANCZOS)
         else:
@@ -107,7 +121,7 @@ def decide(rows, *, image=None, related=(), panel=False, atlas=False, timeout=18
               'when stylized. Give each separate occurrence its own beat. Translate written effects for silent motion and emotion. '
               'Keep drawn anger veins, sweat drops and motion marks as artwork when they contain no lettering. '
               'Preserve verbatim URLs, command switches, pipes, acronyms and software names. Verify them against the lettering. '
-              'Keep bilingual credits when their English is already printed nearby. Read offers and requests from the speaker’s point of view. '
+              'For bilingual credits whose English is printed nearby, return already_english with empty english. Read offers and requests from the speaker’s point of view. '
               'Read adjacent balloons as one scene. Keep clause order, open endings and emphasis, and choose compact '
               'phrasing that will fit the visible balloon. Use empty english only for non-text, duplicated or already English '
               'lettering, or genuinely unreadable fragments. Classify each decision. Use artwork only when you can see the target contains no lettering. Explain briefly. ')
@@ -135,6 +149,13 @@ def decide(rows, *, image=None, related=(), panel=False, atlas=False, timeout=18
         if pair:=row.get('split_interjection'):
             position=('opening','closing')[pair['beat']]
             cue+=f" The separate close-ups share one reaction, {pair['word']}. Choose one two-word English reaction between both targets. This panel contains its {position} word only."
+        if row.get('side_reading'):
+            cue += (' Read the small lettering alongside the main columns. If it supplies a distinct '
+                    'nickname, pun or alternate title, carry both meanings into the English. Use a printed '
+                    'name reading for pronunciation. Omit a redundant phonetic spelling.')
+        if row.get('printed_reference_mark'):
+            from .rendition import REFERENCE_GUIDE
+            cue += ' '+REFERENCE_GUIDE
         if row.get('cover_title'):
             cue += ' '+COVER_TITLE_GUIDE
         if row.get('label_title'):
@@ -154,6 +175,22 @@ def decide(rows, *, image=None, related=(), panel=False, atlas=False, timeout=18
         prompt += (f'For causal questions in IDs {causal_questions}, preserve omitted actors. '
                    'Only supply a specific person if the scene identifies them. Otherwise use a natural '
                    'fragment or indefinite subject. ')
+    if image is not None and atlas and any(row.get('title_paint') for row in rows):
+        rows = [{**row,'ocr':''} if row.get('title_paint') else row for row in rows]
+        prompt += 'The isolated title ink in the numbered crop is one target. Its differently colored subtitle has separate targets. '
+    if language == 'Korean' and image is not None and atlas:
+        # OCR can consistently misread a handwritten final consonant. When several
+        # people are addressed, let vision read their names before it sees a guess.
+        from .rendition import KOREAN_ADDRESS as address, korean_address_line
+        names = {match[1] for row in rows if (match := address.match(row['ocr']))}
+        if len(names) >= 2:
+            rows = [{**row, 'ocr':address.sub('[…],', row['ocr']) if address.match(row['ocr']) else '[…]',
+                     'read_address_from_ink':True}
+                    if korean_address_line(row['ocr'])
+                    else row for row in rows]
+            prompt += ('For the marked addresses, read the Hangul directly from the enlarged numbered crops. '
+                       'If the visible names clearly share a common-word theme, use their natural English '
+                       'equivalents. Preserve ordinary personal names. ')
     if language == "Korean":
         from .rendition import comic_dialogue_guide
         for row in rows:
@@ -260,7 +297,21 @@ def needs_detail(row, decision):
     if not decision:
         return False
     readings = row.get('conflicting_readings')
-    return not decision['english'].strip() or (bool(readings) and decision['source'] not in [row['ocr'], *readings])
+    source = ''.join(decision['source'].split())
+    english = ''.join(decision['english'].split())
+    # Enlarging one already identified Latin label out of context can turn
+    # existing lettering into a spurious translation (especially drawn SFX).
+    # Still review mixed scripts, uncertain crops and short ambiguous marks.
+    if decision.get('category') == 'already_english' and not readings:
+        ocr = row['ocr']
+        if (not any(pattern.search(source + ocr) for pattern in (HAN,HANGUL,KANA))
+                and len(re.findall('[a-zA-Z]', source)) >= 3):
+            def letters(value):
+                return ''.join(c for c in unicodedata.normalize('NFKC', value) if c.isalnum()).casefold()
+            if letters(ocr) == letters(source):
+                return False
+    echo = english == source and any(pattern.search(source) for pattern in (HAN,HANGUL,KANA))
+    return not english or echo or (bool(readings) and decision['source'] not in [row['ocr'], *readings])
 
 
 def review_details(rows, decisions, calls, jobs, state, *, model, image, related, timeout,

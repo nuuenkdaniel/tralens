@@ -4,3 +4,4 @@ paddlex[ocr]==3.7.2
 -r backend/requirements-chatgpt.txt
 python-multipart>=0.0.32,<1
 zxcvbn>=4.5,<5
+pyphen==0.17.2

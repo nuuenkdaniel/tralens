@@ -9,6 +9,57 @@ from tralens.rendering import outlined_sound_cleanup, replacement
 
 
 class OutlinedSoundTests(unittest.TestCase):
+    def test_painted_heading_keeps_small_overlapping_subtitle_and_requires_independent_kana(self):
+        from unittest.mock import Mock
+        from tralens.ocr.painted_titles import recover
+        image=np.full((410,380,3),244,np.uint8)
+        for x in range(80,202,22):
+            image[46:94,x:x+15]=(45,130,240)
+            image[55:82,x+5:x+10]=244
+        part=Text_Box(1,.61,[(79,44),(144,44),(144,94),(79,94)],'くも')
+        subtitle=Text_Box(2,.98,[(112,84),(163,84),(163,94),(112,94)],'小さな話')
+        results=[{'rec_score':.81,'rec_text':'くものうた'},{'rec_score':.78,'rec_text':'くものた'}]
+        boxes=[part,subtitle]
+        recover(image,boxes,Mock(return_value=results))
+        title,second=boxes
+        self.assertIs(second,subtitle)
+        self.assertEqual(title.text,'くものうた')
+        self.assertEqual(title.ocr_metadata['painted_title']['paint'],[240,130,45])
+        fuzzy=[{'rec_score':.81,'rec_text':'くもhうた'},{'rec_score':.78,'rec_text':'くものた'}]
+        exact=[{'rec_score':.84,'rec_text':'くものうた'}]*2
+        improved=[part,subtitle]
+        recover(image,improved,Mock(side_effect=[iter(fuzzy),iter(exact)]))
+        self.assertEqual(improved[0].ocr_metadata['painted_title']['confirmed_reading'],'くものうた')
+        self.assertEqual(improved[0].text,'くものうた')
+        self.assertGreater(title.bbox[2],part.bbox[2]+50)
+        for page,reads in [(image,[results[0],{'rec_score':.9,'rec_text':'あおそら'}]),
+                           (np.full_like(image,244),results)]:
+            boxes=[part,subtitle]
+            recover(page,boxes,Mock(return_value=reads))
+            self.assertEqual(boxes,[part,subtitle])
+
+    def test_undetected_painted_heading_needs_matching_caption_and_independent_ink_read(self):
+        from unittest.mock import Mock
+        from tralens.ocr.painted_titles import recover
+
+        image = np.full((500,400,3),245,np.uint8)
+        for x in range(32,242,35):
+            image[20:90,x:x+21] = (10,145,249)
+        def run(caption_text, ink_text):
+            caption = Text_Box(8,.96,[(32,113),(184,113),(184,126),(32,126)],caption_text)
+            boxes = [caption]
+            recognize = Mock(return_value=iter([
+                {'rec_score':.91,'rec_text':'もものはな！'}, {'rec_score':.84,'rec_text':ink_text}]))
+            recover(image,boxes,recognize)
+            return boxes
+
+        caption,title = run('「もものはながやってきた」','もものはな')
+        self.assertEqual(title.text,'もものはな!')
+        self.assertEqual(title.ocr_metadata['painted_title']['subtitle_id'],caption.box_id)
+        self.assertGreater(title.box_id,caption.box_id)
+        self.assertEqual(len(run('「しろいねこがやってきた」','もものはな')),1)
+        self.assertEqual(len(run('「もものはながやってきた」','ぬいぐるみ')),1)
+
     def test_split_reaction_requires_an_empty_gutter_between_aligned_panels(self):
         from PIL import Image,ImageDraw
         from tralens.ocr.display_readings import split_interjections
@@ -209,6 +260,43 @@ class OutlinedSoundTests(unittest.TestCase):
         divergent = iter(['うみのいろ', 'うみいろ', 'うみのいろ'])
         self.assertIsNone(colored_word(image, boxes, lambda _: next(divergent)))
 
+    def test_outline_rereads_require_matching_ink_and_agreement(self):
+        from tralens.ocr import outlined_run
+
+        pixels = np.full((160, 240, 3), 255, np.uint8)
+        for x in (56, 102, 148):
+            cv2.circle(pixels, (x, 76), 17, (0, 0, 0), 4)
+        cv2.line(pixels, (79, 6), (79, 150), (30, 30, 30), 1)
+        original = Text_Box(3, .92, [[82, 52], [122, 52], [122, 100], [82, 100]], '3')
+        def read(values):
+            def reader(images):
+                self.assertEqual(len(images), 3)
+                self.assertTrue(all(img.shape[1] > 120 for img in images))
+                return [dict(rec_text=s, rec_score=q) for s,q in values]
+            return reader
+        boxes = [original]
+        for other in ('abc', 'キン', 'ツッ', 'ABC'):
+            outlined_run.recover(pixels, boxes, read([('カンッ', .95), (other, .86), ('カンッ', .3)]))
+            self.assertIs(boxes[0], original)
+        boxes.append(Text_Box(4, .95, [[130,50],[169,50],[169,101],[130,101]],'隣の字'))
+        outlined_run.recover(pixels, boxes, lambda _:self.fail('neighbor occupies the letter'))
+        boxes.pop()
+        outlined_run.recover(pixels, boxes, read([('3',.87), ('カンッ',.91), ('カンッ',.84)]))
+        box = boxes[0]
+        self.assertEqual((box.box_id, box.text, box.confidence), (3,'カンッ',.91))
+        self.assertEqual(box.ocr_metadata['outlined_run']['text'],'3')
+        own = cv2.fillPoly(np.zeros(pixels.shape[:2], np.uint8), [np.int32(box.poly)], 1).astype(bool)
+        anchor = outlined_run.original_anchor(box.ocr_metadata, 0, 0, own.shape)
+        np.testing.assert_array_equal(anchor, np.int32(original.poly))
+        for invalid in (None, [1, 2], [[1, 2]] * 3, [[1, float("nan")]] * 4,
+                        [[-10**30, 3]] * 4, [[{}, 4]] * 4):
+            self.assertIsNone(outlined_run.original_anchor(
+                {'outlined_run': {'polygon': invalid}}, 0, 0, own.shape))
+        self.assertIsNone(outlined_run.strokes(pixels, own, np.zeros_like(own), None))
+        mask = outlined_run.strokes(pixels, own, np.zeros_like(own), anchor)
+        self.assertFalse(mask[:,79].any())
+        self.assertTrue(mask[76, [56,102,148]].all())
+
     def test_nameplate_reads_both_names_and_their_separate_pronunciations(self):
         from PIL import Image
         from tralens.ocr.display_readings import nameplates
@@ -380,6 +468,97 @@ class OutlinedSoundTests(unittest.TestCase):
         self.assertEqual(outlined_sounds.confirmed_text(readings),beat*4)
         self.assertIsNone(outlined_sounds.confirmed_text([*readings[:3],beat,'あ']))
         self.assertIsNone(outlined_sounds.confirmed_text([*readings[:2],'ドンドン',*readings[3:]]))
+
+    def test_group_sdxl_failure_retries_same_mask_with_lama_once_and_keeps_translations(self):
+        import time
+        from unittest.mock import Mock, patch
+        from tralens.rendering import reconstruction as rec
+        page = np.full((48,420,3),190,np.uint8)
+        mask = np.zeros(page.shape[:2],bool)
+        mask[15:30,30:46] = mask[20:34,332:353] = True
+        protected = np.zeros_like(mask)
+        protected[:,200:230] = True
+        source = dict(size=[420,48])
+        binding = dict(member_ids=[3,5],request_revision='bound',text='Rattle')
+        sdxl = Mock(config=dict(backend='sdxl-inpaint'))
+        sdxl.reconstruct.side_effect = RuntimeError('worker unavailable')
+        router = Mock(config=dict(backend='auto',models={'lama':dict(backend='lama-onnx-512')}))
+        lama = Mock(config=router.config['models']['lama'])
+        def reconstruct(request,crop,*args,**kwargs):
+            return dict(request_revision=request['revision'],pixels=np.full_like(crop,97))
+        lama.reconstruct.side_effect = reconstruct
+        args = (page,(0,0,420,48),mask,protected,source,binding,sdxl,time.monotonic()+60)
+        with patch.object(rec,'LocalReconstruction',return_value=lama):
+            repaired,details = outlined_sound_cleanup.tile_repair(*args,rec.Budget(maximum_calls=3),router)
+            self.assertEqual(sdxl.reconstruct.call_count,1)
+            self.assertEqual(lama.reconstruct.call_count,2)
+            self.assertTrue(np.array_equal(repaired[~mask],page[~mask]))
+            self.assertTrue((repaired[mask]==97).all())
+            first = sdxl.reconstruct.call_args.args[0]
+            second = details[0]['request']
+            for field in ('source','binding','bounds','commit_mask','inference_mask','protected_mask'):
+                self.assertEqual(first[field],second[field])
+            self.assertEqual(details[0]['worker_fallback']['revision'],first['revision'])
+            with self.assertRaises(TimeoutError):
+                outlined_sound_cleanup.tile_repair(*args,rec.Budget(maximum_calls=1),router)
+            sdxl.reconstruct.side_effect = rec.BindingError('stale')
+            with self.assertRaises(rec.BindingError):
+                outlined_sound_cleanup.tile_repair(*args,rec.Budget(),router)
+            self.assertEqual(lama.reconstruct.call_count,2)
+
+    def test_frontier_refrain_requires_bound_text_and_independent_visual_impressions(self):
+        patch = np.full((90,260,3), (150,119,92), np.uint8)
+        for x in list(range(15,83,14)) + list(range(148,217,14)):
+            cv2.rectangle(patch,(x,24),(x+7,51),(0,0,0),-1)
+            cv2.rectangle(patch,(x+2,27),(x+5,48),(246,246,246),-1)
+        polygons = [np.int32([[x,15],[x+81,15],[x+81,60],[x,60]]) for x in (9,142)]
+        entries = list(enumerate(polygons))
+        score = np.zeros(patch.shape[:2],np.uint8)
+        self.assertFalse(outlined_sound_cleanup.visually_repeated(patch,score,entries,(0,0)))
+        score[24:52] = 128
+        matches = outlined_sound_cleanup.visually_repeated(patch,score,entries,(0,0))
+        self.assertEqual(set(matches), {0,1})
+        self.assertFalse(matches[0] & matches[1])
+        self.assertFalse(outlined_sound_cleanup.visually_repeated(patch,score,[(0,polygons[0]),(1,polygons[0])],(0,0)))
+        raw = [dict(source_id=i,polygon=poly) for i,poly in entries]
+        rows = [dict(binding=dict(member_ids=[i],text='RATTLE',unit_revision=str(i),unit_id=i)) for i,_ in entries]
+        records = [dict(unit=dict(unit_id=i),unit_revision=str(i),
+                        luna_decision=dict(source='ガタガタ',english='RATTLE',category='translation')) for i,_ in entries]
+        self.assertEqual(set(outlined_sound_cleanup.bound_refrains(raw,rows,records,())), {'ガタ'})
+        records[0]['luna_decision']['english'] = 'other'
+        self.assertFalse(outlined_sound_cleanup.bound_refrains(raw,rows,records,()))
+        records[0]['luna_decision']['english'] = 'RATTLE'
+        records[0]['unit_revision'] = 'stale'
+        self.assertFalse(outlined_sound_cleanup.bound_refrains(raw,rows,records,()))
+        from types import SimpleNamespace
+        for record in records:
+            record.pop('luna_decision')
+        records[0]['unit_revision'] = '0'
+        good = SimpleNamespace(selected_revision='picked',readings=[
+            SimpleNamespace(revision='old',text='wrong'),SimpleNamespace(revision='picked',text='ガタガタ')])
+        self.assertEqual(set(outlined_sound_cleanup.bound_refrains(raw,rows,records,[good,good])), {'ガタ'})
+        rows[0]['binding']['reread_selected_revision'] = 'different'
+        self.assertFalse(outlined_sound_cleanup.bound_refrains(raw,rows,records,[good,good]))
+
+    def test_confirmed_long_refrain_only_finishes_strong_neighboring_rims(self):
+        page = np.full((86,555,3), (150,119,92), np.uint8)
+        score = np.zeros(page.shape[:2],np.uint8)
+        for offset in (0,275):
+            for x in range(30+offset,120+offset,18):
+                cv2.rectangle(page,(x,30),(x+7,58),(0,0,0),-1)
+                cv2.rectangle(page,(x+2,33),(x+5,55),(245,245,245),-1)
+                score[33:56,x+2:x+6] = 230
+        # These round strokes do not occur in the reference impression.
+        # Only the touching text-supported one should be added.
+        for x,y,confidence in [(46,24,230),(77,24,10),(231,25,230)]:
+            cv2.circle(page,(x,y),8,(0,0,0),-1)
+            cv2.circle(page,(x,y),5,(245,245,245),-1)
+            cv2.circle(score,(x,y),5,confidence,-1)
+        entries=[(i,np.int32([[x,10],[x+245,10],[x+245,65],[x,65]])) for i,x in enumerate((12,287))]
+        seeds = outlined_sound_cleanup.visually_repeated(page,score,entries,(0,0))
+        self.assertIn((41,19),seeds[0])
+        self.assertNotIn((72,19),seeds[0])
+        self.assertNotIn((226,20),seeds[0])
 
     def test_repeated_cores_avoid_unrelated_lettering(self):
         rgb = np.full((100,220,3),(130,165,199),np.uint8)

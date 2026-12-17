@@ -16,6 +16,7 @@ from ..translation.contracts import canonical, strict_json
 
 POLICY = 'weakest_raw_line_native_cleanup_v1'
 DEFAULT_MINIMUM = .70
+LARGE_DISPLAY = 'uncorroborated_source', 'Large display lettering has no reliable original reading.'
 
 
 def pencil_hatching(image, line):
@@ -174,6 +175,8 @@ def original_lettering_reason(unit, target, detections, bounds, page_size, *, re
         return 'replacement_unchanged_text', 'Preserve the printed list of names.'
     if is_printed_literal(source):
         return 'replacement_unchanged_text', 'Preserve the original technical literal.'
+    if (re.search(r'[ぁ-ヺ一-鿿가-힣]',source) and ''.join(source.split())==''.join(target.split())):
+        return 'replacement_unchanged_text', 'The proposed lettering only changes spacing in the original text.'
     evidence = reviewed_source.strip() if reviewed_source and reviewed_source.strip() else source
     if evidence.isascii() and source.isascii() and unit.selected.origin=='raw_main_reading':
         ids = set(unit.member_ids)
@@ -233,10 +236,12 @@ def original_lettering_reason(unit, target, detections, bounds, page_size, *, re
     confirmed_display = reviewed_source and all(d.get('reason')=='corroborated_repeated_effect'
         or any(d.get('ocr_metadata',{}).get(k,{}).get('reading')==reviewed_source for k in ('colored_word','outlined_display'))
         for d in detections if d['source_id'] in unit.member_ids)
-    if (not confirmed_display and (right-left) > .34*width and bottom-top > .11*height and len(source) <= 12
+    measured_title = len(unit.member_ids)==1 and any(d.get('reason')=='color_ink_title_extent'
+        and d.get('ocr_metadata',{}).get('painted_title') for d in detections if d['source_id'] in unit.member_ids)
+    if (not (confirmed_display or measured_title) and (right-left) > .34*width and bottom-top > .11*height and len(source) <= 12
             and all(d['confidence'] < .82 for d in detections if d['source_id'] in unit.member_ids)
             and not (verify_crop and verify_crop())):
-        return 'uncorroborated_source', 'Large display lettering has no reliable original reading.'
+        return LARGE_DISPLAY
     return None
 
 

@@ -480,6 +480,20 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
     if type(reader_presentations) is not bool or (reader_presentations and crop_reader_model is None):
         raise ValueError('reader presentations requires the explicit local crop reader')
     page_mask = None
+    def mask_for_reading():
+        # The renderer will reuse this exact input-bound map. Only ambiguous
+        # local readings ask for it before translation.
+        nonlocal page_mask
+        if page_mask is None:
+            from PIL import Image
+            from tralens.rendering.segmentation import TextMask
+            with Image.open(rendering_options['image']) as original:
+                page_mask = TextMask(original.convert('RGB'), checked['text_mask_model'])
+        return page_mask.raw
+
+    if text_mask_model is not None and preview_options.get('model') not in MODELS:
+        preview_options['mask_for_reading'] = mask_for_reading
+
     def detect_masked_lines(engine):
         nonlocal page_mask
         from PIL import Image

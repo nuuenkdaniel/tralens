@@ -201,6 +201,36 @@ def emergency_wrap(text, font_data, width, *, size=MIN_SIZE, outline=1):
     return shaped, offsets
 
 
+def condensed_dialogue(text, font_data, coverage, mask, bounds, style, work):
+    """Try whole words at the reader's type height in a narrow source box."""
+    if 'readability_floor' not in style or style.get('rotation') or len(text) > 200:
+        return None
+    x, y, r, b = bounds
+    width, height = r-x, b-y
+    expanded = (5*width)//4
+    if not 0 < width < expanded <= MAX_LOCAL_SIDE or expanded*height > MAX_LOCAL_PIXELS:
+        return None
+    field = mask.crop(bounds)
+    wide = field.resize((expanded,height), Image.Resampling.NEAREST)
+    size = style['readability_floor']
+    try:
+        tile, proof = n.layout(text, font_data, coverage, wide,
+                               {**style,'min_size':size,'max_size':size,'leading':0}, work=work)
+    except n.ResourceLimit:
+        raise
+    except ValueError:
+        return None
+    tile = tile.resize(field.size, Image.Resampling.LANCZOS)
+    ink = tile.getchannel('A').getbbox()
+    if ink is None or (np.asarray(tile.getchannel('A'))[np.asarray(field)==0] != 0).any():
+        return None
+    output = Image.new('RGBA', mask.size)
+    output.paste(tile, (x,y))
+    proof.update(ink_bounds=[x+ink[0], y+ink[1], x+ink[2], y+ink[3]], origin=None,
+                 horizontal_scale=width/expanded)
+    return output, proof
+
+
 def fit(text, font_data, coverage, mask, style, *, work=None):
     """Reduced margins, then smaller type, then character-preserving hard wraps."""
     bounds = mask.getbbox()
@@ -233,6 +263,16 @@ def fit(text, font_data, coverage, mask, style, *, work=None):
         n.require(_insert(text, combined) == provenance['draw_text'], 'best-effort character preservation failed')
         provenance.update(original_text=text, inserted_break_offsets=combined)
         attempts.append({'method': 'emergency_character_wrap', 'status': 'fit', 'size': provenance['size']})
+        if 'readability_floor' in style:
+            from .compact_lettering import splits_word
+            if any(splits_word(text[:i], text[i:]) for i in combined):
+                try:
+                    alternate = condensed_dialogue(text, font_data, coverage, mask, bounds, style, work)
+                except n.ResourceLimit:
+                    alternate = None
+                if alternate:
+                    layer, provenance = alternate
+                    attempts.append({'method':'condensed_whole_words','status':'fit','size':provenance['size']})
     provenance['line_break_policy'] = 'best_effort_exact_characters_v1'
     provenance['typography'] = {'policy': POLICY, 'margin_pixels': 0, 'preferred_size': style['min_size'],
         'content_bounds': list(bounds), 'content_pixels': int(np.count_nonzero(np.asarray(mask))),

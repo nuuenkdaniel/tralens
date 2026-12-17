@@ -60,6 +60,96 @@ class PlacementTests(unittest.TestCase):
             self.assertNotIn('patch_artifact',row['display_fallback'])
             self.assertEqual(row['display_fallback']['layout']['original_text'],row['binding']['text'])
 
+    def test_replace_all_shows_bound_weak_reading_without_clearing_its_wide_box(self):
+        from types import SimpleNamespace
+        raw = [dict(source_id=1, polygon=[[20,30],[330,30],[330,220],[20,220]])]
+        units = [SimpleNamespace(selected=SimpleNamespace(text='元'))]
+        for force in (False, True):
+            row = dict(status='skipped', reason_code='uncorroborated_source',
+                       binding=dict(member_ids=[1], text='Echo!'))
+            out, _, _, ink, footprint, _, summary = v.display(
+                self.image, raw, units, [row], self.image, Image.new('RGBA', self.image.size),
+                self.image, self.font, self.coverage, self.style, replace_all=force)
+            self.assertEqual(summary['displayed_translations'], int(force))
+            if force:
+                self.assertEqual(row['display_fallback']['layout']['original_text'], 'Echo!')
+                self.assertIsNotNone(ink.getbbox())
+                self.assertLess(footprint.sum(), 310 * 190 // 4)
+            np.testing.assert_array_equal(np.asarray(out)[~footprint], np.asarray(self.image)[~footprint])
+
+    def test_isolated_ink_requires_pale_collar_and_respects_foreign_geometry(self):
+        crop = np.full((50, 80, 3), 252, np.uint8)
+        own = np.zeros((50, 80), bool)
+        own[8:44, 20:60] = True
+        probability = np.zeros(own.shape, np.uint8)
+        probability[13:39, 26:32] = probability[14:38, 45:53] = 220
+        crop[probability > 0] = 30
+        blocked = np.zeros_like(own)
+        mask = v.weak_ink_mask(crop, own, blocked, probability)
+        self.assertIsNotNone(mask)
+        self.assertFalse((mask & ~own).any())
+        self.assertTrue(mask[probability > 0].all())
+        blocked[24, 32] = True
+        self.assertIsNone(v.weak_ink_mask(crop, own, blocked, probability))
+        blocked[:] = False
+        crop[probability == 0] = [210, 120, 74]
+        self.assertIsNone(v.weak_ink_mask(crop, own, blocked, probability))
+
+    def test_paper_retry_removes_bleed_but_keeps_rules_and_neighbors(self):
+        page = np.full((100,100,3),250,np.uint8)
+        mask = np.zeros(page.shape[:2],bool)
+        mask[30:70,30:70] = True
+        page[mask] = 0
+        page[45:50,70] = 0
+        owned = np.ones_like(mask)
+        blocked = np.zeros_like(mask)
+        clean,expanded,method = v.repair_paper_ink(page,mask,owned,blocked)
+        self.assertEqual(method,'verified_paper_edge_retry')
+        self.assertTrue(expanded[46,70])
+        self.assertTrue((clean == 250).all())
+        blocked[46,70] = True
+        for guard in ('neighbor','border','outside'):
+            if guard == 'border':
+                blocked[:] = False
+                page[46,70:90] = 0
+            if guard == 'outside':
+                page[46,71:90] = 250
+                owned[:,70:] = False
+            repaired,actual,_ = v.repair_paper_ink(page,mask,owned,blocked)
+            self.assertTrue(np.array_equal(actual,mask))
+            self.assertTrue(np.array_equal(repaired[~mask],page[~mask]))
+
+    def test_confirmed_weak_ink_is_cleaned_even_when_ocr_disagreed(self):
+        from types import SimpleNamespace
+        page = np.full((150, 200, 3), 255, np.uint8)
+        score = np.zeros((150, 200), np.uint8)
+        score[48:91, 85:92] = score[55:90, 105:114] = 240
+        page[score != 0] = 0
+        image = Image.fromarray(page)
+        row = dict(status='skipped', reason_code='uncorroborated_source',
+                   binding=dict(member_ids=[1], text='Echo!'))
+        output, _, _, letters, _, _, summary = v.display(
+            image, [dict(source_id=1, polygon=[[72,40],[126,40],[126,104],[72,104]])],
+            [SimpleNamespace(selected=SimpleNamespace(text='IR'))], [row],
+            image, Image.new('RGBA', image.size), image, self.font, self.coverage,
+            self.style, replace_all=True, probability=score)
+        self.assertEqual(summary['aggressive_replacements'], 1)
+        from tralens.devui.library import reading_text
+        from tralens.rendering.document import transcript_binding
+        self.assertEqual(transcript_binding(row)['text'], 'Echo!')
+        lines, _ = reading_text({'units': [row], 'source': {'size': list(image.size)}},
+                                [dict(source_id=1, polygon=[[72,40],[126,40],[126,104],[72,104]])])
+        self.assertEqual([line['text'] for line in lines], ['Echo!'])
+        exposed = (score != 0) & (np.asarray(letters)[:,:,3] == 0)
+        self.assertTrue(exposed.any())
+        self.assertTrue((np.asarray(output)[exposed] > 245).all())
+
+    def test_wrap_penalizes_apostrophes_inside_words(self):
+        from tralens.rendering.compact_lettering import splits_word
+        for left, right in [("artist'", "s"), ("can", "’t"), ("can’", "t")]:
+            self.assertTrue(splits_word(left, right))
+        self.assertFalse(splits_word("artists' ", "work"))
+
     def test_reader_floor_overflows_edge_box_without_covering_other_text(self):
         from types import SimpleNamespace
         raw = [dict(source_id=i, polygon=poly) for i, poly in enumerate((
@@ -77,6 +167,22 @@ class PlacementTests(unittest.TestCase):
         self.assertGreaterEqual(proof['size'],24)
         self.assertGreater(ink.getbbox()[2],15)
         self.assertIsNone(ink.crop((56,0,109,23)).getbbox())
+
+    def test_replace_all_retries_farther_when_the_first_window_is_full(self):
+        from types import SimpleNamespace
+        image = Image.new('RGB',(400,115),'white')
+        blocked = Image.new('RGBA',image.size)
+        blocked.paste((0,0,0,255),(0,0,200,image.height))
+        raw = [dict(source_id=0,polygon=[[28,20],[45,20],[45,75],[28,75]])]
+        row = dict(status='skipped',reason_code='uncorroborated_source',
+                   binding=dict(member_ids=[0],text='A note.'))
+        unit = SimpleNamespace(selected=SimpleNamespace(text='원문'))
+        native = Image.alpha_composite(image.convert('RGBA'),blocked).convert('RGB')
+        *_,summary = v.display(image,raw,[unit],[row],image,blocked,native,self.font,self.coverage,
+                               dict(min_size=16,max_size=20,readability_floor=16),replace_all=True)
+        self.assertEqual(summary['displayed_translations'],1)
+        self.assertEqual(summary['native_lettering_changed_pixels'],0)
+        self.assertEqual(row['display_fallback']['layout']['original_text'],'A note.')
 
     def test_forced_word_break_keeps_trailing_punctuation_with_letters(self):
         from io import BytesIO
@@ -124,6 +230,28 @@ class PlacementTests(unittest.TestCase):
         blocked[:, :192] = True
         self.assertIsNone(compact_lettering.on_source_paper(clean, blocked, bounds, 'No room', options, 17, None))
 
+    def test_fragmented_word_refits_without_waiting_for_balloon_spill(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering import compact_lettering as c
+        clean = np.full((140,200,3), 255, np.uint8)
+        bounds = (60,25,145,100)
+        blocked = np.zeros(clean.shape[:2],bool)
+        blocked[:,:45] = True
+        font = ImageFont.truetype(BytesIO(self.font), 17)
+        lines = ['Wait ', 'righ', 't ', 'here.']
+        target = ''.join(lines)
+        options = dict(font=font,align='center',spacing=1,stroke_width=1)
+        fitted = ((71,30),(50,66),(0,0),'Wait\nrigh\nt\nhere.',options,
+                  dict(lines=lines,size=17,original_text=target))
+        with patch.object(c,'fit',return_value=fitted):
+            layer,proof = c.letters(clean,bounds,blocked,target,self.font,
+                                    dict(min_size=17,readability_floor=17))
+        self.assertEqual(''.join(proof['lines']),target)
+        self.assertFalse(any(c.splits_word(a,b) for a,b in zip(proof['lines'],proof['lines'][1:])))
+        self.assertEqual(proof['size'],17)
+        self.assertFalse((np.asarray(layer.getchannel('A')).astype(bool) & blocked).any())
+
     def test_short_balloon_spill_keeps_backing_only_over_busy_art(self):
         from io import BytesIO
         from PIL import ImageFont
@@ -138,7 +266,10 @@ class PlacementTests(unittest.TestCase):
             fit = ((10,10), (80,60), (2,0), 'Wait\nright\nhere.',
                    dict(font=font, align='center', spacing=1, stroke_width=1),
                    dict(lines=['Wait ', 'right ', 'here.'], size=17, original_text=text))
-            with patch.object(compact_lettering, 'fit', return_value=fit):
+            # Exercise the backing when there is no free paper large enough
+            # for the renderer to move the lettering onto.
+            with (patch.object(compact_lettering, 'fit', return_value=fit),
+                  patch.object(compact_lettering, 'on_source_paper', return_value=None)):
                 _, proof = compact_lettering.letters(art, (20,20,60,55), np.zeros(art.shape[:2],bool),
                     text, self.font, dict(min_size=17,readability_floor=17))
             self.assertEqual(proof.get('contrast_backing', False), busy)
@@ -154,6 +285,48 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(proof['size'],24)
         self.assertEqual(''.join(proof['lines']),target)
         self.assertFalse((np.asarray(layer.getchannel('A')).astype(bool) & blocked).any())
+
+    def test_long_single_line_can_use_page_width_above_dense_credits(self):
+        from tralens.rendering import compact_lettering
+        from io import BytesIO
+        from PIL import ImageFont
+        font = ImageFont.truetype(BytesIO(self.font), 24)
+        target = 'Printed credits ' * 6
+        width = int(font.getlength(target)) + 60
+        self.assertGreater(width, 1280)
+        blocked = np.ones((155,width),bool)
+        blocked[60:92] = False
+        page = np.full((*blocked.shape,3),235,np.uint8)
+        layer,proof = compact_lettering.letters(page,(100,62,width-100,90),blocked,target,self.font,
+                                               {'min_size':24,'readability_floor':24})
+        self.assertEqual(proof['lines'],[target])
+        self.assertFalse((np.asarray(layer.getchannel('A')).astype(bool) & blocked).any())
+
+    def test_only_last_resort_reflows_a_crowded_credit_strip(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from tralens.rendering import compact_lettering as c
+
+        font = ImageFont.truetype(BytesIO(self.font), 24)
+        target = 'Artwork by a friend\nPrinted in Europe'
+        width = round(font.getlength(target.replace('\n',' ')) * .87)
+        page = np.full((140,width,3),210,np.uint8)
+        blocked = np.ones(page.shape[:2],bool)
+        blocked[55:85] = False
+        style = {'min_size':24, 'readability_floor':24}
+        bounds = (10,55,width-10,85)
+        for text in (target, target.replace('\n',' ')):
+            layer, proof = c.letters(page,bounds,blocked,text,self.font,style)
+            self.assertEqual(proof['original_text'],text)
+            self.assertEqual(proof['draw_text'],text.replace('\n',' '))
+            self.assertEqual(proof['reflowed'],'\n' in text)
+            self.assertEqual(proof['size'],24)
+            self.assertGreaterEqual(proof['horizontal_scale'],.70)
+            self.assertFalse(np.asarray(layer.getchannel('A'))[blocked].any())
+        with self.assertRaises(c.NoLetteringRoom):
+            c.letters(page,bounds,np.ones_like(blocked),target,self.font,style)
+        _, proof = c.letters(page,bounds,np.zeros_like(blocked),target,self.font,style)
+        self.assertEqual(proof['draw_text'],target)
 
     def test_cleanplate_preserves_crossing_rules_without_joining_unrelated_ends(self):
         for color in ((249,249,249),(216,239,218)):

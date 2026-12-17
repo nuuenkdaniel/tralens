@@ -1,11 +1,17 @@
 """Exact lettering for a source whose usual balloon layout could not fit."""
 from io import BytesIO
 import math
+from functools import lru_cache
+import re
 import unicodedata
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+
+class NoLetteringRoom(ValueError):
+    """A candidate is valid, but there is no free rectangle in this window."""
 
 
 def wrap(text, font, width):
@@ -35,7 +41,19 @@ def wrap(text, font, width):
     return lines
 
 
-def fit(text, font_data, bounds, blocked, style, clean):
+def splits_word(left, right):
+    # Possessives and contractions are still one word across an apostrophe.
+    if not left or not right:
+        return False
+    # Separators inside a quantity, price or version are not word boundaries.
+    if len(left) >= 2 and left[-2].isdigit() and left[-1] in ',.:' and right[0].isdigit():
+        return True
+    return (left[-1].isalnum() and right in ('—','–')
+            or (left[-1].isalnum() or left[-1] in "'’") and right[0].isalnum()
+            or left[-1].isalnum() and right[:1] in "'’" and right[1:2].isalnum())
+
+
+def fit(text, font_data, bounds, blocked, style, clean, *, width_scale=1.):
     """Find the closest unoccupied rectangle in this source's neighborhood."""
     left,top,right,bottom = bounds
     h,w = blocked.shape
@@ -71,7 +89,7 @@ def fit(text, font_data, bounds, blocked, style, clean):
         if 'readability_floor' in style:
             words = text.split()
             if words:
-                spans.append(math.ceil(max(font.getlength(word) for word in set(words))) + 2)
+                spans.append(math.ceil(max(font.getlength(word) for word in set(words))*width_scale) + 2)
                 # A hyphen already marks a natural break in narrow names and compounds.
                 if '-' in text or '‐' in text:
                     parts = text.replace('-', '- ').replace('‐', '‐ ').split()
@@ -79,7 +97,7 @@ def fit(text, font_data, bounds, blocked, style, clean):
             spans.extend(range(max(size * 3, preferred // 2), min(w, 2 * preferred), size))
         widths = sorted({min(w-2,max(8,v)) for v in spans})
         for width in widths:
-            lines = wrap(text,font,width-2)
+            lines = wrap(text,font,(width-2)/width_scale)
             if not lines:
                 continue
             shaped = '\n'.join(line.rstrip() for line in lines)
@@ -89,6 +107,7 @@ def fit(text, font_data, bounds, blocked, style, clean):
             options = dict(font=font,align=align,spacing=spacing,stroke_width=outline)
             x,y,r,b = probe.multiline_textbbox((0,0),shaped,**options)
             tw,th = math.ceil(r)-math.floor(x),math.ceil(b)-math.floor(y)
+            tw = max(1,round(tw*width_scale))
             if not (0 < tw <= w and 0 < th <= h):
                 continue
             free = integral[th:,tw:] - integral[:-th,tw:] - integral[th:,:-tw] + integral[:-th,:-tw] == 0
@@ -110,8 +129,7 @@ def fit(text, font_data, bounds, blocked, style, clean):
                 contrast = edges[ys+th,xs+tw]-edges[ys,xs+tw]-edges[ys+th,xs]+edges[ys,xs]
                 costs += spill_cost*contrast/(tw*th)
             idx = costs.argmin()
-            breaks = sum(a and b and a[-1].isalnum() and b[0].isalnum()
-                         for a,b in zip(lines,lines[1:]) if a and b)
+            breaks = sum(splits_word(a, b) for a, b in zip(lines, lines[1:]))
             rank = float(costs[idx]) + 32*breaks + 2*(target/size-1)**2
             if 'readability_floor' in style:
                 rank = (breaks, rank)
@@ -120,10 +138,56 @@ def fit(text, font_data, bounds, blocked, style, clean):
     if best:
         _,xy,dims,origin,shaped,options,lines,size = best
         return xy,dims,origin,shaped,options,dict(original_text=text,lines=lines,size=size)
-    raise ValueError('no unoccupied local rectangle for compact lettering')
+    raise NoLetteringRoom('no unoccupied local rectangle for compact lettering')
 
 
-def on_source_paper(clean, blocked, bounds, shaped, options, size, angle):
+@lru_cache(maxsize=1)
+def english_hyphens():
+    from pyphen import Pyphen
+    return Pyphen(lang='en_US', left=2, right=3)
+
+
+def syllable_lines(text, font):
+    """Try a real English syllable boundary if a short balloon still splits words."""
+    if not re.fullmatch(r"[A-Za-z]+(?: [A-Za-z]+){0,4}[.?!…]*", text):
+        return
+    words = text.split(' ')
+    index = max(range(len(words)),key=lambda i:font.getlength(words[i]))
+    word = words[index].rstrip('.?!…')
+    if len(word) < 6 or not (word.islower() or word.istitle()):
+        return
+    # Prefer the most balanced lines. Preserve source spaces in the layout
+    # record and add the discretionary hyphen only to the displayed lettering.
+    parts = [w+' ' for w in words[:-1]] + words[-1:]
+    positions = sorted(english_hyphens().positions(word),
+                       key=lambda p:max(font.getlength(word[:p]+'-'),font.getlength(words[index][p:])))
+    for cut in positions[:4]:
+        lines = parts[:index] + [word[:cut],parts[index][cut:]] + parts[index+1:]
+        yield lines, index
+
+
+def narrow_breaks(lines, font):
+    """Repair just the split word, keeping the surrounding rows in place."""
+    broken = [i for i,(a,b) in enumerate(zip(lines,lines[1:])) if splits_word(a,b)]
+    if not broken or len(broken)>2 or broken[-1]-broken[0] != len(broken)-1:
+        return
+    start,stop = broken[0],broken[-1]+2
+    parts = ''.join(lines[start:stop])
+    word = parts.rstrip()
+    if not re.fullmatch(r"[A-Z]?[a-z]{5,18}[.?!…]*",word):
+        return
+    candidates = [pieces for pieces,_ in syllable_lines(word,font)]
+    if len(broken) == 2:
+        cuts = english_hyphens().positions(word.rstrip('.?!…'))
+        if len(cuts) == 2:
+            first,second = cuts
+            candidates.append([word[:first],word[first:second],word[second:]])
+    for pieces in candidates:
+        pieces[-1] += parts[len(word):]
+        yield lines[:start]+pieces+lines[stop:],list(range(start,start+len(pieces)-1))
+
+
+def on_source_paper(clean, blocked, bounds, shaped, options, size, angle, *, compact_label=False):
     """Fit actual glyphs on connected source paper, including the corners of tilted labels."""
     left, top, right, bottom = bounds
     pad = min(64, 2 * size)
@@ -149,13 +213,18 @@ def on_source_paper(clean, blocked, bounds, shaped, options, size, angle):
     probe = ImageDraw.Draw(Image.new('L', (1,1)))
     l, t, r, b = probe.multiline_textbbox((0,0), shaped, **options)
     width, height = math.ceil(r)-math.floor(l)+4, math.ceil(b)-math.floor(t)+4
-    if width * height > 150_000 or height > y1-y0 or width*.8 > x1-x0+4:
+    scales = (1., .92, .86, .8)
+    if not angle and re.fullmatch(r"[A-Za-z]{3,18}[.?!…]*",shaped):
+        scales += (.76, .72, .70)
+    if compact_label and not angle:
+        scales += (.76, .72, .70, .68, .66)
+    if width * height > 150_000 or height > y1-y0 or width*scales[-1] > x1-x0+4:
         return None
     tile = Image.new('RGBA', (width, height))
     ImageDraw.Draw(tile).multiline_text((2-math.floor(l), 2-math.floor(t)), shaped, fill='black', **options)
     glyph = tile.crop(tile.getchannel('A').getbbox())
     cx, cy = (left+right)/2-x0, (top+bottom)/2-y0
-    for scale in (1., .92, .86, .8):
+    for scale in scales:
         candidate = glyph if scale == 1 else glyph.resize(
             (max(1, round(glyph.width*scale)), glyph.height), Image.Resampling.LANCZOS)
         if angle:
@@ -174,12 +243,34 @@ def on_source_paper(clean, blocked, bounds, shaped, options, size, angle):
             return candidate, (int(xx[index])+x0, int(yy[index])+y0), scale
 
 
+def condense(text, font_data, frame, blocked, style, clean):
+    """Last resort for a full strip between other lines. Never lower the reader floor."""
+    # Keep explicit line breaks if any condensed layout can preserve them.
+    # Reflow a paragraph only after exhausting those possibilities.
+    for label in dict.fromkeys((text, text.replace('\n', ' '))):
+        for scale in ((.82, .70) if label == text else (1., .82, .70)):
+            try:
+                result = fit(label, font_data, frame, blocked, style, clean, width_scale=scale)
+            except NoLetteringRoom:
+                continue
+            proof = result[-1]
+            proof.update(original_text=text, horizontal_scale=scale, reflowed=label != text)
+            return result
+    raise NoLetteringRoom('no unoccupied local rectangle for compact lettering')
+
+
 def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
     left,top,right,bottom = bounds
     full_h,full_w = blocked.shape
     # Start locally. An especially dense panel can leave the only contiguous
     # space for a long paragraph just outside the first search window.
-    limits = (768, 1280) if 'readability_floor' in style and max(full_w,full_h)>768 else (768,)
+    limits = [768]
+    if 'readability_floor' in style:
+        # A long credit line can occupy almost the full page width while the
+        # two adjacent rows leave room for exactly one line at the reader floor.
+        for limit in (1280, 2048):
+            if max(full_w,full_h) > limits[-1]:
+                limits.append(limit)
     for limit in limits:
         sw,sh = min(full_w,limit),min(full_h,limit)
         sx = min(full_w-sw,max(0,(left+right-sw)//2))
@@ -189,38 +280,122 @@ def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
         try:
             xy,(w,h),origin,shaped,options,proof = fit(text,font_data,frame,blocked[roi],style,clean[roi])
             break
-        except ValueError:
-            if limit == limits[-1]:
+        except NoLetteringRoom:
+            if limit != limits[-1]:
+                continue
+            if 'readability_floor' not in style:
                 raise
+            xy,(w,h),origin,shaped,options,proof = condense(text, font_data, frame, blocked[roi], style, clean[roi])
     xy = (xy[0]+sx,xy[1]+sy)
     x,y = xy
     displaced = x+w <= left or x >= right or y+h <= top or y >= bottom
-    if 'readability_floor' in style and ((displaced and len(proof['lines']) >= 3)
+    # Narrow narration boxes can have their center in the right place while
+    # the rendered rectangle straddles their border and neighboring artwork.
+    source = clean[top:bottom,left:right]
+    spilling = (len(proof['lines']) >= 2 and np.mean(source.min(axis=2) >= 245) >= .8
+                and np.mean(clean[y:y+h,x:x+w].min(axis=2) < 245) > .10)
+    broken = any(splits_word(a, b) for a, b in zip(proof['lines'], proof['lines'][1:]))
+    compact_label = (style.get('overlapping_printed_label') and not angle
+                     and re.fullmatch(r"[A-Za-z][A-Za-z'-]*(?: [A-Za-z][A-Za-z'-]*){1,3}[.?!]?",text))
+    if ('readability_floor' in style and not angle and not compact_label and len(proof['lines']) >= 2):
+        from .balloon_paragraph import paragraph
+        fitted = paragraph(clean, blocked, bounds, (x,y,w,h), text, options['font'], proof['size'],
+                           broken=broken or displaced,
+                           prior=None if 'horizontal_scale' in proof else (origin, shaped, options))
+        if fitted:
+            return fitted
+    if 'readability_floor' in style and (compact_label or broken or ((displaced or spilling) and len(proof['lines']) >= 2)
                                          or (angle and len(proof['lines']) == 1)):
-        breaks = [proof['lines']]
-        if displaced and len(proof['lines']) >= 3:
+        breaks = [] if broken else [proof['lines']]
+        if displaced or spilling or broken:
             # A layout chosen in another panel may be too wide for this balloon.
-            for width in (round(1.25*(right-left)), right-left):
+            widths = [round(1.25*(right-left)), right-left]
+            if broken:
+                # The initial search reserves a rectangle around outlined glyphs.
+                # On verified paper the actual ink can fit between curved borders.
+                longest = max((options['font'].getlength(word) for word in text.split()), default=0)
+                widths.insert(0, max(right-left, math.ceil(longest)))
+            for width in dict.fromkeys(widths):
                 lines = wrap(text, options['font'], width)
                 if lines and lines not in breaks and not any(
-                        a[-1:].isalnum() and b[:1].isalnum() for a,b in zip(lines,lines[1:])):
+                        splits_word(a, b) for a,b in zip(lines,lines[1:])):
                     breaks.append(lines)
-        for lines in breaks:
-            candidate = '\n'.join(line.rstrip() for line in lines)
-            anchored = on_source_paper(clean, blocked, bounds, candidate, options, proof['size'], angle)
+        if compact_label:
+            words = text.split()
+            stacked = [w+' ' for w in words[:-1]] + words[-1:]
+            if stacked not in breaks:
+                breaks.append(stacked)
+        candidates = [(lines,None) for lines in breaks]
+        if broken and not angle:
+            candidates.extend(syllable_lines(text,options['font']))
+        for lines, hyphen_after in candidates:
+            candidate = '\n'.join(line.rstrip()+('-' if i==hyphen_after else '') for i,line in enumerate(lines))
+            anchored = on_source_paper(clean, blocked, bounds, candidate, options, proof['size'], angle, compact_label=bool(compact_label))
             if anchored:
                 tile, position, scale = anchored
                 layer = Image.new('RGBA', (full_w, full_h))
                 layer.paste(tile, position)
                 if angle:
                     proof.update(source_rotation=angle, origin=None)
+                if hyphen_after is not None:
+                    proof['discretionary_hyphen_after_line'] = hyphen_after
                 proof.update(draw_text=candidate, lines=lines, horizontal_scale=scale,
                              placement_policy='source_balloon_paper', ink_bounds=layer.getchannel('A').getbbox())
                 return layer, proof
+    draw_width = w
+    if proof.get('horizontal_scale', 1.) != 1.:
+        box = ImageDraw.Draw(Image.new('L',(1,1))).multiline_textbbox((0,0),shaped,**options)
+        draw_width = math.ceil(box[2])-math.floor(box[0])
+    if broken and not angle and 'readability_floor' in style and len(text) <= 100:
+        # Dense forms may have a strip beside the source outside the balloon paper.
+        # Keep the font height and protect the full outlined glyph rectangle.
+        center = ((left+right)/2,(top+bottom)/2)
+        distance = math.hypot(x+w/2-center[0],y+h/2-center[1])
+        max_distance = distance + proof['size']/2
+        breaks = sum(splits_word(a,b) for a,b in zip(proof['lines'],proof['lines'][1:]))
+        for scale in (.82,.70):
+            try:
+                pos, dims, offset, words, opts, layout = fit(
+                    text,font_data,frame,blocked[roi],style,clean[roi],width_scale=scale)
+            except NoLetteringRoom:
+                continue
+            bx,by = pos[0]+sx,pos[1]+sy
+            bw,bh = dims
+            count = sum(splits_word(a,b) for a,b in zip(layout['lines'],layout['lines'][1:]))
+            if count >= breaks or math.hypot(bx+bw/2-center[0],by+bh/2-center[1]) > max_distance:
+                continue
+            xy = x,y = bx,by
+            w,h = dims
+            origin,shaped,options,proof = offset,words,opts,layout
+            box = ImageDraw.Draw(Image.new('L',(1,1))).multiline_textbbox((0,0),shaped,**options)
+            draw_width = math.ceil(box[2])-math.floor(box[0])
+            proof['horizontal_scale'] = scale
+            breaks = count
+            if not breaks:
+                break
+    # If the space is too narrow for a whole word, try syllable breaks
+    # inside the already approved rectangle. Never shrink the type height.
+    if broken and not angle and 'readability_floor' in style and '\n' not in text:
+        probe = ImageDraw.Draw(Image.new('L',(1,1)))
+        for lines,indices in narrow_breaks(proof['lines'],options['font']):
+            candidate = '\n'.join(line.rstrip()+('-' if i in indices else '') for i,line in enumerate(lines))
+            l,t,r,b = probe.multiline_textbbox((0,0),candidate,**options)
+            width,height = math.ceil(r)-math.floor(l),math.ceil(b)-math.floor(t)
+            if height > h or width*.70 > w:
+                continue
+            shaped = candidate
+            draw_width = max(w,width)
+            origin = ((draw_width-width)//2-math.floor(l),(h-height)//2-math.floor(t))
+            proof.update(lines=lines,horizontal_scale=w/draw_width)
+            if len(indices) == 1:
+                proof['discretionary_hyphen_after_line'] = indices[0]
+            else:
+                proof['discretionary_hyphen_after_lines'] = indices
+            break
     surface = clean[y:y+h,x:x+w]
     light = np.median(surface) >= 128
     ink,outline = ('black','white') if light else ('white','black')
-    tile = Image.new('RGBA',(w,h))
+    tile = Image.new('RGBA',(draw_width,h))
     draw = ImageDraw.Draw(tile)
     if 'readability_floor' in style and len(proof['lines']) >= 3:
         # An outline separates a short word from line art. A paragraph over
@@ -240,9 +415,31 @@ def letters(clean, bounds, blocked, text, font_data, style, *, angle=None):
                                     and np.mean(detail[outside] > 30) < .18)
             if not outline_suffices:
                 backing = (255,255,255,225) if light else (0,0,0,225)
-                draw.rounded_rectangle((0,0,w-1,h-1),radius=options['stroke_width']*2,fill=backing)
+                draw.rounded_rectangle((0,0,draw_width-1,h-1),radius=options['stroke_width']*2,fill=backing)
                 proof['contrast_backing'] = True
     draw.multiline_text(origin,shaped,fill=ink,stroke_fill=outline,**options)
+    if ('readability_floor' in style and len(proof['lines']) >= 5 and len(text) >= 90
+            and light and low > 150 and np.mean(surface.max(axis=2) < 128) > .015):
+        # Sparse line art on paper can cross a paragraph without changing
+        # the tenth percentile. Soften only ink close to the actual glyphs.
+        radius = max(1, proof['size'] // 6)
+        alpha = np.asarray(tile.getchannel('A'))
+        halo = cv2.dilate(alpha, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1,)*2))
+        paper = Image.new('RGBA', tile.size, 'white')
+        paper.putalpha(Image.fromarray(halo // 2))
+        tile = Image.alpha_composite(paper, tile)
+        proof['paragraph_halo'] = radius
+    if draw_width != w:
+        tile = tile.resize((w,h), Image.Resampling.LANCZOS)
+    if 'readability_floor' in style and not proof.get('contrast_backing'):
+        # Judge the rasterized strokes against the actual repair. A bright
+        # border can make the rectangle's median disagree with every glyph.
+        from .aggressive import contrast_on_plate
+        color = 0 if light else 255
+        ink_style = {'fill':[color]*3, 'outline_fill':[255-color]*3}
+        tile, review = contrast_on_plate(tile, {'resolved_style':ink_style}, surface)
+        if 'ink_contrast' in review:
+            proof.update(review)
     layer = Image.new('RGBA',(clean.shape[1],clean.shape[0]))
     layer.paste(tile,xy)
     proof.update(draw_text=shaped, ink_bounds=layer.getchannel('A').getbbox())

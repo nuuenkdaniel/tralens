@@ -20,7 +20,7 @@ PROTECTION_POLICY='exact_commits_with_separate_layout_clearance_v1'
 MAX_REGIONS=64
 MAX_LOCAL_WORK=16_777_216
 HARD_REASONS={'runtime_locality','alpha_containment','erasure_obstacle','typography_containment',
-    'evaluation_cap','replacement_unchanged_text','uncorroborated_source','ruled_table_cell'}
+    'evaluation_cap','replacement_unchanged_text','uncorroborated_source','ruled_table_cell','painted_cover_title'}
 
 
 def settings(removal,backend,config):
@@ -289,7 +289,7 @@ def adjacent_ellipsis(crop, own, protected):
     return added
 
 
-def masks(crop,own,protected,*,probability=None):
+def masks(crop,own,protected,*,probability=None,source_text=''):
     """Return distinct evidence and removal candidates; uncertain cuts are allowed."""
     # Multichannel local contrast captures light outlines and colored lettering;
     # it is only image evidence, NOT a learned semantic prediction.
@@ -300,7 +300,7 @@ def masks(crop,own,protected,*,probability=None):
     if probability is not None:
         rec.require(probability.shape==own.shape and probability.dtype==np.uint8,'local learned mask shape/type')
         try:
-            support,details=source_support.derive(crop,own,protected,probability)
+            support,details=source_support.derive(crop,own,protected,probability,source_text=source_text)
             # Artwork contrast elsewhere in an oversized detector polygon is not
             # evidence that a narrower lettering mask failed to remove its text.
             contrast &= support
@@ -570,6 +570,14 @@ def split_touching_glyph(crop,guard,glyph,rules):
     gaps = p.dilate((chords!=0) & (banks==0),1)
     bridge = guard & glyph & ink & gaps & ~p.dilate(rules,4)
     return kept | (guard & p.dilate(bridge,1))
+
+
+def detached_from_paper(plate, removal, ink):
+    """A white balloon was cleaned, but the new lettering landed on artwork."""
+    if not removal.any() or not ink.any() or (removal & ink).any():
+        return False
+    return (np.mean(plate[removal].min(axis=1) >= 245) >= .8
+            and np.mean(plate[ink].min(axis=1) < 245) > .5)
 
 
 def placement_obstacles(crop, own):
@@ -982,7 +990,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             x,y,r,b=bounds;crop=original[y:b,x:r].copy()
             placement_protected=protected|clearance[y:b,x:r]
             rec.require(crop.size and own.any(),'empty recovery source')
-            predicted,ladder,evidence=masks(crop,own,protected,
+            reading = geometry.raw[(type(ids[0]).__name__,ids[0])].get('text','') if len(ids)==1 else ''
+            predicted,ladder,evidence=masks(crop,own,protected,source_text=reading,
                 probability=probability[y:b,x:r] if probability is not None else None)
             handwriting = None
             extended_strokes = None
@@ -995,6 +1004,16 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     ladder = [('measured_caption_ink', cap)] * 2
                     evidence['caption_ink_pixels'] = int(cap.sum())
             hollow_inference = None
+            if len(ids) == 1 and probability is not None:
+                mark = geometry.raw[(type(ids[0]).__name__, ids[0])]
+                if mark.get('reason') == 'corroborated_outlined_run':
+                    from ..ocr import outlined_run
+                    anchor = outlined_run.original_anchor(mark.get('ocr_metadata'), x, y, own.shape)
+                    strokes = outlined_run.strokes(crop, own, protected, anchor)
+                    if strokes is not None:
+                        predicted = hollow_inference = strokes
+                        ladder = [('measured_outline_run', strokes)] * 2
+                        evidence = {'policy':'measured_outline_run', 'source_removal_verified':False}
             if probability is not None and all(geometry.raw[(type(m).__name__,m)].get('reason')
                     == 'corroborated_repeated_effect' for m in ids):
                 strokes = source_support.hollow_effect_masks(crop,own,protected,probability[y:b,x:r])
@@ -1616,6 +1635,30 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                               for pad in (2, 3)]
                     hollow_inference = None
                     evidence['isolated_printed_strokes'] = int(core.sum())
+            # Only exchange the existing cleanup and lettering as a pair. If
+            # the target cannot fit inside the original frame, keep the usual
+            # readable layout and its normal Replace Always fallback.
+            if (len(ids)==1 and not row.get('effect_style') and 'readability_floor' in style
+                    and len(row['binding']['text']) <= 40 and handwriting is None
+                    and (backend is None or backend.config.get('backend')=='auto')):
+                label = source_support.paper_label(crop, own, placement_protected)
+                if label is not None:
+                    paper, ink, angle = label
+                    interior = Image.fromarray(np.uint8(paper)*255)
+                    try:
+                        trial, metrics = n.layout(row['binding']['text'],font_data,coverage,interior,
+                            {**style,'rotation':angle,'leading':.04,'outline':0,'fill':[0]*3})
+                    except n.ResourceLimit:
+                        raise
+                    except ValueError:
+                        pass
+                    else:
+                        layer, proof, content = trial, metrics, interior
+                        predicted = ink
+                        ladder = [('framed_paper_label',ink)]*2
+                        hollow_inference = ink
+                        entry['placement_frame'] = 'framed_paper_label'
+                        evidence = {'policy':'framed_paper_label','source_removal_verified':False}
             entry.update(bounds=bounds,layout=proof,mask_evidence=evidence)
             artifacts[f'recovery-{i:03d}-original.png']=Image.fromarray(crop)
             artifacts[f'recovery-{i:03d}-lettering-evidence.png']=Image.fromarray(predicted.astype(np.uint8)*255)
@@ -1659,6 +1702,10 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # surviving speed line so its original white pixels stay sharp.
                 candidate=cv2.inpaint(crop,np.uint8(inference),3,cv2.INPAINT_TELEA)
                 method='local_painted_strokes'
+            if name == 'framed_paper_label':
+                candidate = crop.copy()
+                candidate[mask] = 255
+                method = 'dominant_surface_fill'
             if name == 'measured_caption_ink':
                 # Continue the pale paper through lettering, committing only the measured strokes.
                 surround = p.dilate(mask,4) & ~mask & ~protected
@@ -1744,7 +1791,10 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     candidate[mask] = tone
                     inference, context = mask, None
                     method = 'dominant_surface_fill'
-            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(backend,crop,inference)
+            # Several narrow letters can form a single broad mask after
+            # closing. Preserve shading across the strokes with LaMa if available.
+            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(
+                backend, crop, inference, prefer_structure=bool(entry['mask_evidence'].get('shaded_strokes')))
             req=rec.request(source,row['binding'],job['bounds'],crop,inference,mask,protected,attempt=round_index,
                 model=rec.model_identity(selected.config) if selected else None)
             prefix=f'recovery-{i:03d}-{round_index}'
@@ -1846,7 +1896,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
         if job['best'] is None:continue
         i=job['i'];row=rows[i];entry=row['reconstruction']
         _,candidate,mask,method,chosen,signals=job['best'];x,y,r,b=job['bounds'];layer=job['layer']
-        if (layer is not None and job['handwriting_layout'] is not None
+        if (layer is not None and entry.get('placement_frame') != 'framed_paper_label' and job['handwriting_layout'] is not None
                 and (job['handwriting_core'] is not None or np.any(
                     (np.asarray(layer.getchannel('A'))!=0) & p.dilate(candidate.min(2)<185,2)))):
             if font_resolver is not None:
@@ -2151,6 +2201,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 target = row['binding']['text']
                 n.validate_text(target,coverage)
                 lettering = {**style, 'connected_balloon': entry['attempts'][chosen].get('trimmed_to_balloon_paper', False)}
+                ids = row['binding']['member_ids']
+                if len(ids)==1 and geometry.raw[(type(ids[0]).__name__,ids[0])].get('ocr_metadata',{}).get('overlapping_detection'):
+                    lettering['overlapping_printed_label'] = True
                 frame = (sx,sy,sx+sw,sy+sh)
                 occupied = job['protected'] | blocked
                 if job['spaced_label']:
@@ -2180,7 +2233,14 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry.update(status='cleanup_candidate_only',reason=entry.get('placement_failure','earlier_output_reserved'),
                 selected_attempt=chosen,method=method,assessment=signals)
             continue
-        if row.get('source_rotation'):
+        if (entry.get('placement_frame') == 'readable_overflow' and not row.get('effect_style')
+                and detached_from_paper(candidate, mask, local_alpha)):
+            # The crop only had room above or beside the source. Let the
+            # full-page visibility pass try its wider, centered placement.
+            entry.update(status='cleanup_candidate_only', reason='detached_from_paper',
+                         selected_attempt=chosen, method=method, assessment=signals)
+            continue
+        if row.get('source_rotation') and entry.get('placement_frame') != 'framed_paper_label':
             paper = ~placement_obstacles(candidate,job['own'])
             if row.get('effect_style') or row.get('lettering_role') == 'shout':
                 from .replacement import painted_panel_limits
@@ -2192,6 +2252,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             local_alpha = np.asarray(layer.getchannel('A')) != 0
             entry['layout'] = job['proof']
         plate[y:b,x:r][mask]=candidate[mask];erase[y:b,x:r]|=mask;layout[y:b,x:r]|=local_alpha
+        if 'readability_floor' in style and not row.get('effect_style'):
+            layer,job['proof'] = contrast_on_plate(layer, job['proof'], plate[y:b,x:r])
+            entry['layout'] = job['proof']
         new_text.alpha_composite(layer,dest=(x,y));alpha[y:b,x:r]|=local_alpha
         occupied=mask|local_alpha
         reserved[y:b,x:r]|=occupied
@@ -2211,3 +2274,24 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
     n.verify_pixel_audit(n.pixel_audit(rgb,final_clean,composite,erase,alpha,~(erase|layout)))
     summary.update(learned_calls=budget.calls,learned_seconds=budget.seconds,seconds=time.monotonic()-started)
     return rows,final_clean,new_text,composite,erase,layout,artifacts,summary
+
+
+def contrast_on_plate(layer, proof, plate):
+    """Choose ordinary black or white dialogue ink from the background under its strokes."""
+    style = proof.get('resolved_style', {})
+    fill = style.get('fill')
+    if fill not in ([0,0,0], [255,255,255]) or style.get('outline_fill') != [255-fill[0]]*3:
+        return layer, proof
+    rgba = np.asarray(layer)
+    core = (rgba[:,:,3] >= 224) & (rgba[:,:,:3] == fill[0]).all(axis=2)
+    if core.sum() < 16:
+        return layer, proof
+    # A mixed panel already benefits from the opposite-color outline. Switch
+    # only when most letter interiors would disappear against the cleanplate.
+    tones = cv2.cvtColor(plate, cv2.COLOR_RGB2GRAY)[core].astype(np.int16)
+    if np.mean(np.abs(tones-fill[0]) < 90) < .7:
+        return layer, proof
+    pixels = rgba.copy()
+    pixels[:,:,:3] = 255 - pixels[:,:,:3]
+    updated = {**style, 'fill':style['outline_fill'], 'outline_fill':fill}
+    return Image.fromarray(pixels), {**proof, 'resolved_style':updated, 'ink_contrast':'cleanplate'}

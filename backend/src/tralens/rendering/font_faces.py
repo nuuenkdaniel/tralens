@@ -125,7 +125,25 @@ class ApprovedFaces:
         return font
 
     def resolve_display(self, row):
-        """Preserve the bound transcript when a decorative symbol needs a print substitute."""
+        """Keep the transcript exact while adapting unsupported forms for printing."""
+        text = row['binding']['text']
+        # Fullwidth Latin letters may have glyphs in a CJK fallback but fail
+        # horizontal layout validation. Fold only ASCII-width variants.
+        widths = {c: chr(ord(c) - 0xFEE0) for c in text if '！' <= c <= '～'}
+        if widths:
+            label = ''.join(widths.get(c, c) for c in text)
+            printable = {**row, 'binding': {**row['binding'], 'text': label}}
+            font = self._resolve_printable(printable)
+            selection = printable['font_selection']
+            row['font_selection'] = {
+                **selection, 'reason': 'width_normalization', 'exact_target_preserved': False,
+                'display_text': selection.get('display_text', label),
+                'substitutions': {**widths, **selection.get('substitutions', {})},
+            }
+            return font
+        return self._resolve_printable(row)
+
+    def _resolve_printable(self, row):
         try:
             return self.resolve(row)
         except MissingGlyphs:

@@ -16,6 +16,18 @@ class LunaTests(unittest.TestCase):
     def flow(self, **kwargs):
         return self.f.run_flow(model=luna.MODEL, run_local_model=True, max_attempts=1, **kwargs)
 
+    def test_identified_latin_lettering_needs_no_isolated_rewrite(self):
+        def review(ocr, source, **extra):
+            decision = dict(source=source, english='', category='already_english')
+            return luna.needs_detail(dict(ocr=ocr, **extra), decision)
+        self.assertFalse(review('ZOOoM', 'ZOOOM!!'))
+        self.assertFalse(review('Jane Doe · A. Smith', 'Jane Doe * A. Smith'))
+        self.assertTrue(review('ZOOoM','BOOM!'))
+        self.assertTrue(review('Zoom','Zoom',conflicting_readings=['Zoon']))
+        self.assertTrue(review('LS','ls'))
+        for mixed in ('Open の', 'Open 门', 'Open 문'):
+            self.assertTrue(review(mixed, mixed))
+
     def test_overlapping_marks_need_an_independently_read_character(self):
         self.assertTrue(luna.supported_mark('ㅋㅋ', ['ᄏᄏ']))
         self.assertFalse(luna.supported_mark('ㅋㅋ', ['ㅎㅎ']))
@@ -44,6 +56,20 @@ class LunaTests(unittest.TestCase):
         prompt = model.call_args.args[2]
         self.assertIn("For target ID 4: A final -자", prompt)
         self.assertNotIn("For target ID 9:", prompt)
+
+    def test_korean_addresses_are_reread_only_with_numbered_images(self):
+        rows = [dict(id=i,box=[0,0,44,16],ocr=s) for i,s in enumerate(
+            ('지수, 왔니?', '정민, 반가워!', '유진?!', '날씨가 좋다.'))]
+        with patch.object(luna.frontier, 'infer', return_value={'regions': []}) as model:
+            luna.decide(rows, language='Korean', image=self.f.image, atlas=True)
+            prompt = model.call_args.args[2]
+            self.assertNotIn('정민', prompt)
+            self.assertIn('날씨가 좋다.', prompt)
+            self.assertEqual(rows[1]['ocr'], '정민, 반가워!')
+            luna.decide(rows[:1], language='Korean', image=self.f.image, atlas=True)
+            self.assertIn('지수',model.call_args.args[2])
+            luna.decide(rows, language='Korean')
+            self.assertIn('정민',model.call_args.args[2])
 
     def test_malformed_or_duplicate_regions_do_not_invalidate_siblings(self):
         def decision(i):
@@ -135,6 +161,20 @@ class LunaTests(unittest.TestCase):
         record = next(r for r in state['units'] if identity in r['unit']['member_ids'])
         self.assertEqual(record['status'],'preview')
 
+    def test_unread_crop_sheet_binds_only_unique_requested_ids(self):
+        from tralens.translation import discovery
+        rows = [dict(id=i,box=(10,12,32,60),magnify=True) for i in (2,5)]
+        read = [{'id':2,'source':'グイ'},{'id':5,'source':'入'},{'id':5,'source':'人'},
+                {'id':400,'source':'犬'}]
+        def infer(tmp,model,prompt,paths,schema,timeout):
+            self.assertEqual(len(paths),3)
+            self.assertTrue(paths[-1].is_file())
+            self.assertIn('reread',schema['required'])
+            return {'regions':[],'reread':read}
+        with patch.object(discovery.frontier,'infer',side_effect=infer):
+            result = discovery.propose(self.f.image,[],luna.MODEL,30,unread=rows)
+        self.assertEqual([(r['empty_id'],r['source']) for r in result],[(2,'グイ')])
+
     def test_blank_outline_can_be_read_without_duplicate_membership(self):
         from PIL import Image
         from tralens.ocr.types import Text_Box
@@ -156,6 +196,46 @@ class LunaTests(unittest.TestCase):
         self.assertNotEqual(recovered.box_id,empty.box_id)
         self.assertEqual(recovered.ocr_metadata['empty_detection']['text'],'')
         self.assertEqual(recovered.paddle_text,'パタン')
+
+    def test_overlapping_unread_and_weak_reading_form_one_sign_only_after_visual_read(self):
+        from types import SimpleNamespace
+        from tralens.ocr.types import Text_Box
+        from tralens.translation import discovery
+        def rect(identity,x,reading,confidence):
+            return Text_Box(identity,confidence,[(x,20),(x+19,20),(x+19,40),(x,40)],reading)
+        blank,weak = rect(1,18,'',0),rect(2,10,'力',.7)
+        weak.reason = 'neighbor_overlap'
+        engine = SimpleNamespace(raw_detections=[[blank,weak]])
+        def scan(image,polygons,model,timeout,*,unread):
+            self.assertEqual(unread[0]['box'],(10,20,37,40))
+            return [dict(empty_id=1,source='案内図',box=[100,200,380,410])]
+        with patch.object(discovery,'propose',side_effect=scan), patch('tralens.ocr.automatic_units.propose_page_from_boxes'):
+            discovery.extend(engine,self.f.image,(100,100),luna.MODEL,30)
+        recovered, = engine.raw_detections[0]
+        self.assertEqual(recovered.selected_text,'案内図')
+        self.assertEqual(recovered.ocr_metadata['overlapping_detection']['source_id'],2)
+        self.assertIsNone(discovery._overlapping_label(blank,[blank,weak,rect(3,36,'口',1)]))
+        weak.paddle_confidence=.96
+        self.assertIsNone(discovery._overlapping_label(blank,[blank,weak]))
+
+    def test_overlapping_ends_of_one_word_can_share_a_visual_reread(self):
+        from tralens.ocr.types import Text_Box
+        from tralens.translation.discovery import _overlapping_label
+
+        for vertical in (False, True):
+            def box(identity, x, y, width, height, text):
+                points = [(x,y),(x+width,y),(x+width,y+height),(x,y+height)]
+                if vertical:
+                    points = [(b,a) for a,b in points]
+                result = Text_Box(identity,.4,points,text)
+                result.reason = 'neighbor_overlap'
+                return result
+            line = box(1,10,10,100,32,'さら')
+            end = box(2,95,12,50,30,'')
+            expected = (10,10,42,145) if vertical else (10,10,145,42)
+            self.assertEqual(_overlapping_label(end,[line,end]),(line,expected))
+            for separate in (box(2,107,12,50,30,''),box(2,95,32,50,30,''),box(2,92,12,20,56,'')):
+                self.assertIsNone(_overlapping_label(separate,[line,separate]))
 
     def test_repeated_beats_can_share_a_corner_but_not_a_center_or_another_word(self):
         from types import SimpleNamespace

@@ -7,6 +7,71 @@ from tralens.rendering import source_support
 
 
 class SourceSupport(unittest.TestCase):
+    def test_tilted_labels_separate_the_frame_from_the_print(self):
+        for angle in (-21, 0, 14):
+            for scale in (1, 2):
+                image = np.full((142*scale,214*scale,3),255,np.uint8)
+                own = np.zeros(image.shape[:2],np.uint8)
+                cv2.rectangle(image,(46*scale,43*scale),(168*scale,99*scale),(0,0,0),2*scale)
+                cv2.putText(image,'GATE',(60*scale,82*scale),cv2.FONT_HERSHEY_SIMPLEX,
+                            1.2*scale,(0,0,0),3*scale)
+                own[39*scale:104*scale,41*scale:173*scale] = 1
+                transform = cv2.getRotationMatrix2D((107*scale,71*scale),angle,1)
+                size = own.shape[::-1]
+                pixels = cv2.warpAffine(image,transform,size,borderValue=(255,255,255))
+                member = cv2.warpAffine(own,transform,size).astype(bool)
+                empty = np.zeros_like(member)
+                interior, strokes, measured = source_support.paper_label(pixels,member,empty)
+                self.assertAlmostEqual(measured,angle,delta=1)
+                self.assertGreater(strokes.sum(),500*scale*scale)
+                self.assertFalse(strokes[~interior].any())
+                self.assertTrue((pixels[interior & ~strokes] >= 230).all())
+                self.assertIsNone(source_support.paper_label(pixels,member,strokes))
+                self.assertIsNone(source_support.paper_label(pixels,empty,empty))
+                pixels[~interior] = 255
+                self.assertIsNone(source_support.paper_label(pixels,member,empty))
+
+    def test_dim_lettering_crosses_a_painted_edge(self):
+        paint = np.full((115,255,3), [192,160,125], np.uint8)
+        paint[:44] = [132,75,52]
+        lines = np.zeros(paint.shape[:2],np.uint8)
+        for x in (49,90,137,179):
+            cv2.ellipse(lines,(x,56),(12,19),0,0,360,1,4)
+        ink = lines.astype(bool)
+        paint[ink] //= 2
+        own = np.zeros_like(ink)
+        own[27:87,27:203] = True
+        other = np.zeros_like(own)
+        other[:,211:] = True
+        paint[other] = 18
+        probability = np.uint8(ink)*225
+        probability[:,105:] = 0
+        mask,record = source_support.derive(paint,own,other,probability)
+        self.assertTrue(record['shaded_strokes'])
+        self.assertTrue(mask[ink].all())
+        self.assertFalse(mask[other].any())
+        self.assertFalse(mask[:,110:118].any())
+        self.assertLess(mask.sum(), .65 * own.sum())
+        # No independent evidence for a missed stroke when all ink is covered.
+        self.assertIsNone(source_support.shaded_strokes(
+            cv2.cvtColor(paint,cv2.COLOR_RGB2GRAY),own,other,mask,60))
+
+    def test_dark_letter_touching_light_tone_retains_the_edge(self):
+        from PIL import Image
+        from tralens.rendering.best_effort import native_plan
+
+        paper = np.full((155,320,3),255,np.uint8)
+        paper[:38] = 231
+        art = paper.copy()
+        for j,x in enumerate((60,120,180,245)):
+            cv2.rectangle(art,(x,38 if not j else 47),(x+6,99),(0,0,0),-1)
+        source = dict(source_id=0, text='샘플간판',
+                      polygon=[[45,28],[273,28],[273,112],[45,112]])
+        plan = native_plan(Image.fromarray(art),[source],[0],allow_tight_source_seed=True,recover_sign=True)
+        self.assertGreater(plan.evidence['shaded_ink_pixels'],0)
+        art[plan.erase] = plan.restored_pixels
+        np.testing.assert_array_equal(art,paper)
+
     def test_white_keyline_on_striped_paint_uses_only_matching_sides(self):
         ground=np.full((125,90,3),[174,191,213],np.uint8)
         ground[::9]=[192,209,230]

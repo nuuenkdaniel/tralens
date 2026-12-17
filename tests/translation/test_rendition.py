@@ -11,6 +11,23 @@ from tralens.translation import rendition
 
 class SingleRendition(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('fugashi','unidic_lite','jaconv')),'local dictionary unavailable')
+    def test_painted_name_requires_a_confirmed_reading_and_one_printed_cognate(self):
+        from tralens.translation.rendition import painted_title_name
+        source = 'ぽけもん!'
+        proof = {'confirmed_reading':source}
+        self.assertEqual(painted_title_name(source,proof,['新しいPokemonのお話']), 'Pokemon!')
+        self.assertIsNone(painted_title_name(source,{},['新しいPokemonのお話']))
+        self.assertIsNone(painted_title_name(source,proof,['Pokemon','作者: https://Pokemon.org']))
+        self.assertIsNone(painted_title_name('あおぞら',{'confirmed_reading':'あおぞら'},['平和な物語']))
+
+    def test_korean_address_alternatives_require_same_page_peers_and_a_confusable_name(self):
+        from tralens.translation.rendition import korean_address_prompt
+        group = ['시나온, 잘 했어.','카밀레, 좋아.','후추?!']
+        self.assertIn('시나몬',korean_address_prompt(group[0],group))
+        self.assertIsNone(korean_address_prompt(group[0],group[:2]))
+        self.assertIsNone(korean_address_prompt('후추?!',group))
+        self.assertIsNone(korean_address_prompt('카리, 좋아.',group))
+
     def test_affectionate_suffix_requires_a_personal_name(self):
         self.assertEqual(rendition.affectionate_name('お願い、健太たん'),('健太','Kenta'))
         self.assertIsNone(rendition.affectionate_name('それを見てたんだ'))
@@ -593,6 +610,134 @@ class SingleRendition(unittest.TestCase):
             self.assertEqual(result.status,'preview')
             self.assertEqual(result.translations[0][1],'Hello! / Hi there!')
             self.assertEqual(provider.generate.call_count,2)
+
+    def test_short_label_does_not_inherit_a_whole_panel_of_dialogue(self):
+        from tralens.translation.contracts import Style
+        prose = 'Every member of our club will meet today. ' * 4
+        for source,lang in [('久','ja'),('好','zh'),('문','ko')]:
+            style = Style(source_language=lang)
+            policy = rendition.retry_policy(source,prose,style)
+            self.assertEqual(policy,rendition.EXCESS_DIALOGUE)
+            original = {'messages':[{'role':'user','content':'scene text', 'images':['crop']}]}
+            tested = rendition.payload(original,policy,source)
+            self.assertNotIn('images',tested['messages'][0])
+            self.assertTrue(tested['messages'][0]['content'].endswith(source))
+            self.assertTrue(rendition.candidate_matches(policy,prose,'Door',source))
+            self.assertFalse(rendition.candidate_matches(policy,prose,prose,source))
+            self.assertIsNone(rendition.retry_policy(source,'Is that what you really think?',style))
+
+    def test_invalid_tight_label_retries_text_only_after_a_finished_response(self):
+        from dataclasses import replace
+        original = fixture()[2][0]
+        reading = replace(original.selected,text='門')
+        unit = replace(original,readings=(reading,),selected_revision=reading.revision)
+        request = TranslationRequest((unit,),(unit.unit_id,))
+        paragraph = 'These club members have class in a different room today. ' * 3
+        for response,expected,attempts in [('bad JSON','Gate',3),(TimeoutError(),None,2)]:
+            runtime = Mock()
+            runtime.generate.side_effect = [paragraph,response,'Gate']
+            tr = PreviewTranslator(runtime,model='translategemma:27b',profile=TRANSLATEGEMMA,
+                single_rendition=True,context_crop=lambda unit,**options:(b'crop',[0,0,12,12],''))
+            result = tr.translate(request)
+            self.assertEqual(runtime.generate.call_count,attempts)
+            if expected:
+                self.assertEqual(result.translations[0][1],expected)
+                self.assertNotIn('images',runtime.generate.call_args.kwargs['payload']['messages'][0])
+            else:
+                self.assertEqual(result.status,'failed')
+                self.assertFalse(result.translations)
+
+    def test_weak_overlapping_marks_need_an_independent_empty_mask(self):
+        import numpy as np
+        from types import SimpleNamespace
+
+        mask = np.zeros((200, 320), np.uint8)
+        def reading(identity, text, confidence=.29, reason='neighbor_overlap'):
+            lines = [dict(status='review', reason=reason, confidence=confidence, text=c,
+                          polygon=[[i,20],[i+140,20],[i+140,150],[i,150]])
+                     for i, c in zip(range(30, 300, 85), text)]
+            return SimpleNamespace(page_json='p', unit_id=identity, member_ids=tuple(range(len(text))),
+                                   structural_reasons=('unknown_region_ownership',),
+                                   selected=SimpleNamespace(origin='raw_main_reading', text=text,
+                                                            evidence_json=json.dumps(lines)))
+        marks = reading(1, 'L木')
+        def check(target=marks, *peers):
+            return rendition.scene_without_lettering(target, peers, lambda:mask)
+        self.assertTrue(check(marks, reading(2, '1')))
+        for text in ('木', '木立', 'ザッ', 'ドン', 'X音ッ', 'FX'):
+            self.assertFalse(check(reading(1, text)))
+        self.assertFalse(check(reading(1, 'A木', .84)))
+        self.assertFalse(check(reading(1, 'A木', reason='recognized')))
+        self.assertFalse(check(marks, reading(2, '何', .94)))
+        self.assertFalse(check(marks, reading(2, 'もう一度')))
+        mask[48, 120] = 90
+        self.assertFalse(check())
+        mask[48:96, 101:123] = 24
+        self.assertFalse(check())
+
+    def test_repeated_latin_initial_requires_independent_page_evidence(self):
+        from types import SimpleNamespace
+        def printed(box_id,source,score,page='a'):
+            evidence=[{'status':'accepted','confidence':score,'text':source}]
+            return SimpleNamespace(page_json=page,member_ids=(box_id,),selected=SimpleNamespace(
+                text=source,origin='raw_main_reading',evidence_json=json.dumps(evidence)))
+        unit=printed(2,'Q',.999)
+        self.assertTrue(rendition.repeated_latin_initial(unit,[unit,printed(8,'Q',.999)]))
+        for second in [unit,printed(3,'O',1.),printed(3,'Q',.83),printed(3,'Q',1.,'b')]:
+            self.assertFalse(rendition.repeated_latin_initial(unit,[second]))
+
+    def test_disagreeing_short_latin_copy_preserves_a_weak_original(self):
+        from types import SimpleNamespace
+        unit=SimpleNamespace(selected=SimpleNamespace(text='F',origin='raw_main_reading',
+            evidence_json='[{"status":"review","confidence":0.25}]'))
+        self.assertTrue(rendition.original_short_latin(unit,'on','on'))
+        self.assertFalse(rendition.original_short_latin(unit,'の','of'))
+        self.assertFalse(rendition.original_short_latin(unit,'on','Onward'))
+        unit.selected.evidence_json='[{"status":"accepted","confidence":0.96}]'
+        self.assertFalse(rendition.original_short_latin(unit,'on','on'))
+
+    def test_chinese_sound_reread_requires_uncertain_emphatic_display_ink(self):
+        from types import SimpleNamespace
+        def unit(word,confidence,width):
+            evidence=[{'confidence':confidence,'polygon':[(0,0),(width,0),(width,60),(0,60)]}]
+            return SimpleNamespace(member_ids=(1,),selected=SimpleNamespace(
+                text=word,origin='raw_main_reading',evidence_json=json.dumps(evidence)))
+        self.assertTrue(rendition.chinese_display_effect(unit('哐当！',.6,135)))
+        for item in [unit('哐当！',.98,135),unit('哐当！',.6,36),unit('帮我看看。',.65,120)]:
+            self.assertFalse(rendition.chinese_display_effect(item))
+        self.assertIn('laughter',rendition.comic_dialogue_guide('zh','嘿嘿嘿！'))
+        self.assertNotIn('laughter',rendition.comic_dialogue_guide('zh','嘿，你好！'))
+
+    def test_short_mimetic_dictionary_entry_requests_one_printable_effect(self):
+        from tralens.translation.contracts import Style
+        for src in ('ざわざわ','ドキドキ'):
+            self.assertEqual(rendition.retry_policy(src,'(onomatopoeia) flutter; nervous; excited',Style()),
+                             rendition.SOUND_LETTERING)
+            self.assertIsNone(rendition.retry_policy(src,'Flutter!',Style()))
+
+    def test_partially_translated_lines_retry_without_losing_numbers(self):
+        from tralens.translation.contracts import Style
+        for lang, word in [('ja','掲示板'), ('zh','公告栏'), ('ko','게시판')]:
+            style = Style(source_language=lang)
+            source = word + ' 2'
+            guide = f'Please read “{word}” as board.'
+            self.assertNotEqual(rendition.retry_policy(source, guide, style), rendition.MIXED_ENGLISH)
+            draft = 'See ' + source
+            policy = rendition.retry_policy(source, draft, style)
+            self.assertEqual(policy, rendition.MIXED_ENGLISH)
+            payload = rendition.payload({'messages':[{'role':'user','content':'page'}]}, policy, source)
+            self.assertIn(source, payload['messages'][0]['content'])
+            for text in (draft, 'See board 3', '2'):
+                self.assertFalse(rendition.candidate_matches(policy, draft, text, source))
+            self.assertTrue(rendition.candidate_matches(policy, draft, 'See board 2', source))
+            self.assertNotEqual(rendition.retry_policy(source, 'See board 2', style), policy)
+
+    def test_clipped_initials_cannot_expand_into_surrounding_paragraphs(self):
+        from tralens.translation.contracts import Style
+        self.assertEqual(rendition.retry_policy('S','Sure.\nI can fix it.\nHold on.',Style()),
+                         rendition.EXCESS_DIALOGUE)
+        self.assertIsNone(rendition.retry_policy('氷','Ice',Style()))
+        self.assertIsNone(rendition.retry_policy('SOS','Send help now!',Style()))
 
     def test_only_retry_lost_contrast_in_japanese_to_english(self):
         from tralens.translation.contracts import Style

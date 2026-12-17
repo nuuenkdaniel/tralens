@@ -306,6 +306,9 @@ def banner_term(unit, units):
 
 
 BORROWED = 'neighbor_name_in_short_line'
+MIXED_ENGLISH = 'incomplete_english_translation'
+SOURCE_LETTERS = re.compile(r'[ぁ-ヺ一-鿿가-힣]')
+EXCESS_DIALOGUE = 'unrelated_dialogue_for_short_label'
 NOUN_LABEL = 'common_noun_label'
 SINGLE_ADJECTIVE = re.compile(r'[A-Za-z]+(?:able|ous|ful|less|ive)[.!]?', re.I)
 SOUND_LETTERING = 'emphatic_sound_as_stage_direction'
@@ -373,7 +376,7 @@ def extra_circumstance(source, target):
                 and re.search(r'\b(?:with (?:the|an?|my|our|his|her)|while|because|leaving the)\b',target,re.I))
 
 
-SELECTION = {CONTEXT_GLOSS:'contextual_sense', SOUND_LETTERING:'sound_lettering', BORROWED:'isolated_target', NOUN_LABEL:'common_noun', URGENT:"urgency", BAR_CALL:"bar_address", REREAD:"consistent_local_reread", **{key:'visual_context' for key in VISUAL_POLICIES}, TICKET_GATE:'station_label', BANNER_TERM:'page_title_term', GLOSS:'single_caption_gloss', SUBJECT:'unfinished_subject', COMMAND:'command_verb', LOAN:'technical_loanword', POLICY:'single_rendition',
+SELECTION = {MIXED_ENGLISH: "complete_english", EXCESS_DIALOGUE:'isolated_source', CONTEXT_GLOSS:'contextual_sense', SOUND_LETTERING:'sound_lettering', BORROWED:'isolated_target', NOUN_LABEL:'common_noun', URGENT:"urgency", BAR_CALL:"bar_address", REREAD:"consistent_local_reread", **{key:'visual_context' for key in VISUAL_POLICIES}, TICKET_GATE:'station_label', BANNER_TERM:'page_title_term', GLOSS:'single_caption_gloss', SUBJECT:'unfinished_subject', COMMAND:'command_verb', LOAN:'technical_loanword', POLICY:'single_rendition',
              UNFINISHED:'unfinished_contrast', WAIT:'request_to_wait'}
 
 
@@ -427,8 +430,94 @@ def contains_loanword(target, term):
     return bool(term and re.search(r'\b'+re.escape(term)+r'(?:s|es|ed|ing|d)?\b',undashed,re.I))
 
 
+def scene_without_lettering(unit, peers, mask_for_reading):
+    """Check isolated, overlapping OCR guesses against the independent text mask.
+
+    A lone character or sound, a supported stroke, or any readable page
+    context keeps its normal translation path. Never discard a translation.
+    """
+    if (unit.selected.origin != 'raw_main_reading' or not 2 <= len(unit.member_ids) <= 4
+            or 'unknown_region_ownership' not in unit.structural_reasons
+            or len(unit.selected.text) != len(unit.member_ids)
+            or not re.search('[A-Za-z0-9]', unit.selected.text)
+            or not re.search('[一-鿿]', unit.selected.text) or re.search('[ぁ-ヺ]', unit.selected.text)):
+        return False
+    from .contracts import strict_json
+    lines = strict_json(unit.selected.evidence_json)
+    if (len(lines) != len(unit.member_ids) or any(
+            line.get('reason') != 'neighbor_overlap' or line.get('status') != 'review'
+            or len(line.get('text', '')) != 1 or line.get('confidence', 1) >= .5 for line in lines)):
+        return False
+    for other in peers:
+        if other.page_json != unit.page_json or other.unit_id == unit.unit_id:
+            continue
+        if (other.selected.origin != 'raw_main_reading' or len(other.selected.text) > 1
+                or any(r.get('confidence', 1) >= .5 for r in strict_json(other.selected.evidence_json))):
+            return False
+    points = [p for line in lines for p in line['polygon']]
+    xs, ys = zip(*points)
+    l, t, r, b = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+    if min(r-l, b-t) < 96 or min(l, t) < 0:
+        return False
+    mask = mask_for_reading()
+    if b >= mask.shape[0] or r >= mask.shape[1]:
+        return False
+    # Large artwork can carry a few isolated low-probability speckles.
+    area = mask[t:b+1, l:r+1]
+    return int(area.max()) < 52 and int((area > 20).sum()) < .001 * area.size
+
+
+def repeated_latin_initial(unit, peers):
+    """Two independent, confident readings can identify a repeated printed initial."""
+    from .contracts import strict_json
+    source = unit.selected.text
+    if not re.fullmatch('[A-Z]',source):
+        return False
+    def confirmed(item):
+        if len(item.member_ids)!=1 or item.selected.origin!='raw_main_reading':
+            return False
+        evidence = strict_json(item.selected.evidence_json)
+        return (len(evidence)==1 and evidence[0].get('status')=='accepted'
+                and evidence[0].get('text')==source and evidence[0].get('confidence',0)>=.995)
+    return confirmed(unit) and any(other.page_json==unit.page_json and other.selected.text==source
+        and set(other.member_ids).isdisjoint(unit.member_ids) and confirmed(other) for other in peers)
+
+
+def original_short_latin(unit, reading, english):
+    """Keep printed Latin fragments when the independent crop yields no translation."""
+    if not isinstance(english,str) or not isinstance(reading,str):
+        return False
+    original = unit.selected.text.strip()
+    visible = reading.strip()
+    if (not re.fullmatch(r'[A-Za-z0-9]{1,3}',original) or not re.fullmatch(r'[A-Za-z0-9]{1,3}',visible)
+            or visible!=english.strip()):
+        return False
+    if visible.casefold()==original.casefold():
+        return True
+    if len(original)!=1 or unit.selected.origin!='raw_main_reading':
+        return False
+    rows = json.loads(unit.selected.evidence_json)
+    return len(rows)==1 and rows[0].get('status')=='review' and rows[0].get('confidence',1)<.5
+
+
 def retry_policy(source, target, style):
+    if (style.target_language in ('English', 'en') and
+            re.fullmatch(r'[ぁ-ヺ一-鿿가-힣A-Za-z0-9]{1,3}[。.!！?？…]*', source.strip())):
+        words = len(target.split())
+        printed_lines = sum(bool(line.strip()) for line in target.splitlines())
+        if words >= 16 or (printed_lines >= 3 and words >= 5):
+            return EXCESS_DIALOGUE
+    if (style.target_language in ('English', 'en') and SOURCE_LETTERS.search(source)
+            and SOURCE_LETTERS.search(target) and len(re.findall('[A-Za-z]', target)) >= 3):
+        # A pronunciation guide may need to quote the original spelling.
+        quoted = re.sub(r'“[^”]+”|"[^"]+"|「[^」]+」', '', target)
+        if SOURCE_LETTERS.search(quoted) or not re.search(
+                r'\b(?:read|pronounce[ds]?|spell(?:ed|ing)?|written|characters?)\b', target, re.I):
+            return MIXED_ENGLISH
     if style.source_language in ('Japanese','ja') and style.target_language in ('English','en'):
+        if (re.fullmatch(r'[ぁ-ヺー]{2,10}',source.strip())
+                and re.match(r'\s*[([](?:onomatopoeia|mimetic(?: word)?)[)\]]',target,re.I)):
+            return SOUND_LETTERING
         if (SINGLE_ADJECTIVE.fullmatch(target.strip()) and re.fullmatch(r'[一-鿿]{2,6}',source)
                 and lexical_hint(source,NOUN_LABEL)):
             return NOUN_LABEL
@@ -500,6 +589,15 @@ def candidate_matches(policy, primary, candidate, source='', *, term=None):
     if policy == NOUN_LABEL:
         return (not SINGLE_ADJECTIVE.fullmatch(candidate.strip())
                 and bool(re.fullmatch(r"[A-Za-z]+(?:[ -][A-Za-z']+){0,4}[.]?",candidate.strip())))
+    if policy == MIXED_ENGLISH:
+        return (bool(re.search('[A-Za-z]{2}', candidate)) and not SOURCE_LETTERS.search(candidate)
+                and re.findall(r'\d+', primary) == re.findall(r'\d+', candidate)
+                and len(candidate.split()) <= len(primary.split()) + 2 * len(SOURCE_LETTERS.findall(primary)) + 3
+                and not commentary_output(source, candidate))
+    if policy == EXCESS_DIALOGUE:
+        return (0 < len(candidate.split()) <= 10 and bool(re.search(r'[A-Za-z]', candidate))
+                and not re.search(r'[ぁ-ヺ一-鿿가-힣\n]|\b(?:the (?:lettering|crop|image) (?:reads|says|shows)|inside the crop)\b', candidate,re.I)
+                and not commentary_output(source, candidate))
     if policy == BORROWED:
         removes_circumstance = (extra_circumstance(source,primary) and not extra_circumstance(source,candidate)
                                 and len(candidate.split()) <= len(primary.split())+2)
@@ -585,6 +683,17 @@ def payload(original, policy=POLICY, source='', *, term=None, punctuation='', sc
         raise ValueError('single-rendition retry requires one native specialist user message')
     text=messages[0]['content']
     marker='Please translate the following '
+    if policy == MIXED_ENGLISH:
+        messages[0] = {'role':'user', 'content':(
+            'Translate the entire line into English, including embedded terms. Write names in Latin '
+            'letters. Keep all numbers. Return only the translated line. Source: ' + source)}
+        result.pop('format', None)
+        return result
+    if policy == EXCESS_DIALOGUE:
+        messages[0] = {'role':'user', 'content':'Translate only this short printed label into English. '
+                       'Return the lettering by itself. Source: '+source}
+        result.pop('format', None)
+        return result
     if policy == CONTEXT_GLOSS:
         messages[0] = {'role':'user', 'content':(
             'Choose the English meaning of the target that is supported by the other printed text. '
@@ -802,6 +911,10 @@ def shortage_exclamation(source, nearby):
             'Translate the affirmative discovery, preserving the speaker’s surprise.')
 
 
+REFERENCE_GUIDE = ('The small printed ※ is a footnote marker. Keep one asterisk next to the '
+                   'corresponding English term and preserve the rest of the clause.')
+
+
 def annotation_guide(record):
     if not record:
         return ''
@@ -997,6 +1110,39 @@ ITEM_INTRODUCTION = re.compile(r'([一-鿿々])があれば[!！].{1,22}\1です
 COVER_TITLE_GUIDE = ('This is the whole colored title of the work. For a kana name, romanize the '
                      'printed syllables in order, including combinations with small kana. Preserve its punctuation. '
                      'Keep the title distinct from words in the subtitle.')
+
+def painted_title_name(source, metadata, nearby):
+    """A coined kana title can echo a visibly printed Latin name in its subtitle."""
+    if metadata.get('confirmed_reading')!=source or not re.fullmatch(r'[ぁ-ゖァ-ヺー]{3,16}[!?…]*',source):
+        return None
+    import jaconv
+    from difflib import SequenceMatcher
+    match = re.fullmatch(r'([ぁ-ゖァ-ヺー]+)([!?…]*)',source)
+    name = jaconv.kana2alphabet(jaconv.kata2hira(match[1])).capitalize()
+    # Restrict the comparison to capitalized names embedded in Japanese copy.
+    # Latin-only credits, URLs, and ordinary descriptive titles are excluded.
+    terms = {term for line in nearby if re.search(r'[ぁ-ヺ一-鿿]',line) and '://' not in line
+             for term in re.findall(r'(?<![A-Za-z])[A-Z][a-z]{4,18}(?![A-Za-z])',line)}
+    matches = [t for t in terms if t[:4].lower()==name[:4].lower() and abs(len(t)-len(name))<=2
+               and SequenceMatcher(None,t.lower(),name.lower()).ratio()>=.75]
+    return name+match[2] if len(matches)==1 else None
+
+
+def painted_title_prompt(source, metadata, nearby):
+    """Use a corroborated kana reading to ground a short painted title's English spelling."""
+    if metadata.get('confirmed_reading')!=source:
+        return COVER_TITLE_GUIDE+' Read the ink. Two uncertain OCR attempts: '+json.dumps(metadata.get('reads',[]),ensure_ascii=False)
+    match = re.fullmatch(r'([ぁ-ゖァ-ヺー]{3,16})([!?…]*)',source)
+    if not match:
+        return COVER_TITLE_GUIDE+' Read the ink.'
+    import jaconv
+    spelling = jaconv.kana2alphabet(jaconv.kata2hira(match[1])).capitalize()+match[2]
+    terms = list(dict.fromkeys(w for text in nearby for w in re.findall(r'[A-Za-z][A-Za-z-]{2,24}',text)))[:24]
+    return (f'The painted comic title reads {source}. Its romanized spelling is {spelling}. '
+            'Translate a descriptive title or use the printed pronunciation for a coined name or pun. '
+            'Preserve its ending and punctuation. Use established words from the subtitle only as context: '
+            +json.dumps(terms)+'. Return only the English title.')
+
 
 def contemptuous_address(source, lines):
     if (len(lines)==3 and ''.join(lines)==source and lines[0].endswith('の')
@@ -1528,6 +1674,14 @@ def stuttered_reading(unit):
     return split_onset(unit.selected.text,[by_id.get(i,'') for i in unit.order])
 
 
+def plain_lettering(source,target):
+    """Remove model-added emphasis markers while retaining literal printed symbols."""
+    emphasis = re.fullmatch(r'(\*{1,2})([^*\n]+)\1', target)
+    if emphasis and '*' not in source and '＊' not in source and re.search(r'[A-Za-z]', emphasis[2]):
+        return emphasis[2].strip()
+    return target
+
+
 def printed_cadence(source, target, *, unit=None):
     """Keep a trailing thought open and avoid duplicating a single uncertainty marker."""
     if not target or not target.strip():
@@ -1589,9 +1743,7 @@ def printed_cadence(source, target, *, unit=None):
             initials = ''.join(word[0].upper() for word in words)
             if initials == stem + 'I':
                 target = target[:definition.start()] + initials + target[definition.start()+len(stem):]
-    emphasis = re.fullmatch(r'(\*{1,2})([^*\n]+)\1', target)
-    if emphasis and '*' not in source and '＊' not in source and re.search(r'[A-Za-z]', emphasis[2]):
-        target = emphasis[2].strip()
+    target = plain_lettering(source,target)
     closing_quotes = "」』”’\"'"
     source_speech = source.rstrip().rstrip(closing_quotes).rstrip()
     if source_speech.endswith(('…', '...')):
@@ -1631,8 +1783,71 @@ OUTLINED_FRAGMENT_GUIDE = (
     'the interrupted word. Letter that brief action or reaction in English with an ellipsis.')
 
 
+KOREAN_ADDRESS = re.compile(r'^([가-힣]{2,6})\s*[,，]')
+
+
+def korean_address_line(source):
+    return KOREAN_ADDRESS.match(source) or re.fullmatch(r'[가-힣]{2,6}[!?？！]+',source)
+
+
+def korean_address_prompt(target, peers):
+    """Offer close Hangul spellings only when the page supplies a set of addresses."""
+    import unicodedata
+    match = KOREAN_ADDRESS.match(target)
+    if not match or len(target)>60:
+        return None
+    names = []
+    for source in peers:
+        vocative = KOREAN_ADDRESS.match(source)
+        if vocative:
+            name = vocative[1]
+        elif re.fullmatch(r'[가-힣]{2,6}[!?？！]+',source):
+            name = source.rstrip('!?？！')
+        else:
+            continue
+        if name not in names:
+            names.append(name)
+    if not 3<=len(names)<=6 or match[1] not in names:
+        return None
+    alternatives = {}
+    initial = {'ᄋ':'ᄆ','ᄆ':'ᄋ'}
+    for name in names:
+        word = unicodedata.normalize('NFD',name)
+        spellings = [unicodedata.normalize('NFC',word[:i]+initial[c]+word[i+1:])
+                     for i,c in enumerate(word) if c in initial]
+        if spellings:
+            alternatives[name] = spellings
+    if match[1] not in alternatives:
+        return None
+    return ('Translate only the target Korean comic utterance into natural English. The speaker addresses several people by name. '
+            'Check whether these names form a consistent set of ordinary words being used as names. If they do, use their natural '
+            'English meanings as character names. Otherwise keep the individual personal names. A round or square initial consonant '
+            'can be confused in small Korean handwriting. Spelling alternatives are uncertain and may be nonsense. Correct a spelling '
+            'only if it is a recognizable word and two other names support the same theme. Preserve the rest of the target utterance '
+            'and all punctuation. All names: '+json.dumps(names,ensure_ascii=False)+'; possible spellings: '
+            +json.dumps(alternatives,ensure_ascii=False)+'. Target: '+target)
+
+
+def chinese_display_effect(unit):
+    """Uncertain short, emphatic display text can be a drawing of a sound."""
+    reading = unit.selected
+    if (reading.origin != 'raw_main_reading' or len(unit.member_ids) != 1
+            or not re.fullmatch(r'[一-鿿]{2,6}[!！]{1,6}',reading.text)):
+        return False
+    rows = json.loads(reading.evidence_json)
+    if len(rows) != 1 or rows[0].get('confidence',1) >= .72:
+        return False
+    poly = rows[0].get('polygon',[])
+    if len(poly) != 4:
+        return False
+    xs,ys = zip(*poly)
+    return max(xs)-min(xs)>=80 and max(ys)-min(ys)>=32
+
+
 def comic_dialogue_guide(language, source):
     if language in ("Chinese", "zh"):
+        if re.fullmatch(r'([哈嘿嘻])\1+[!！…。]*',source.strip()):
+            return 'This is repeated laughter. Keep its rhythm as a short English chuckle. '
         # A subjectless caption can put the regretted action directly after
         # the verb. Restrict this cue to an identifiable action complement.
         match = re.fullmatch(

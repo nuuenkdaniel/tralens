@@ -24,6 +24,90 @@ def box(source_id, bounds, text="字", score=.3):
 
 
 class AutomaticUnitTests(unittest.TestCase):
+    def test_compound_glyphs_stay_in_one_row_and_repeated_beats_stay_separate(self):
+        from tralens.ocr.types import Text_Group
+        from tralens.ocr.automatic_units import join_split_ideographs
+
+        def glyph(i, x, y, text):
+            return Text_Group([Text_Box(i,.96,[(x,y),(x+25,y),(x+25,y+25),(x,y+25)],text)])
+
+        row = [glyph(i,i*26,i*3,c) for i,c in enumerate('図書館')]
+        other = glyph(3,50,40,'年')
+        result = join_split_ideographs([row[1],other,row[2],row[0]],set())
+        self.assertEqual(len(result),2)
+        self.assertIn(other,result)
+        self.assertEqual([v.text for v in result[-1].group],list('図書館'))
+        self.assertEqual(join_split_ideographs(row,{1}),row)
+        for text in ('人人','一二三四五'):
+            line = [glyph(i,i*26,0,c) for i,c in enumerate(text)]
+            self.assertEqual(join_split_ideographs(line,set()),line)
+
+    def test_role_and_two_names_retain_all_five_source_bindings(self):
+        def box(i, rect, text):
+            l,t,r,b=rect
+            return Text_Box(i,.98,[(l,t),(r,t),(r,b),(l,b)],text)
+        boxes=[box(0,(106,25,131,151),'研究会会長'),box(1,(75,25,101,74),'山田'),
+               box(2,(76,85,101,129),'春菜'),box(3,(94,25,111,73),'やまだ'),
+               box(4,(96,86,108,130),'はるな')]
+        page = Image.new('RGB',(180,210),'white')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'source.png'
+            def run(items):
+                page.save(path)
+                batch = a.propose_page_from_boxes(items,path,complementary_ownership=True,regroup_companions=True)
+                return [p for p in batch.proposals if p.grouping_method == 'vertical_nameplate']
+            proposal, = run(boxes)
+            self.assertEqual(proposal.main_ids,(0,1,2))
+            self.assertEqual(proposal.annotation_ids,(3,4))
+            self.assertFalse(run(boxes[:-1]))
+            ImageDraw.Draw(page).line((12,80,104,80), fill='black', width=3)
+            self.assertFalse(run(boxes))
+
+    def test_interleaved_rows_need_common_ownership_pitch_and_no_divider(self):
+        import numpy as np
+        from tralens.ocr.types import Text_Group
+        def line(i, y, text, x=24):
+            return Text_Box(i, .96, [(x,y),(x+94,y),(x+94,y+24),(x,y+24)], text)
+        image = np.full((120,150,3), 255, np.uint8)
+        outer = Text_Group([line(1,12,'ついに'), line(3,70,'ました')],
+                           method='geometry_fallback', direction='horizontal')
+        def group(text='でき', x=24, owners=None):
+            mid = Text_Group([line(2,41,text,x)], method='region_geometry', direction='horizontal')
+            return [list(b.box_id for b in g.group)
+                    for g in a.join_interleaved_rows([outer,mid], image, owners or {})]
+        self.assertEqual(group(), [[1,2,3]])
+        self.assertEqual(group(owners={1:8, 2:8, 3:8}), [[1,2,3]])
+        self.assertEqual(group(owners={1:8, 2:9, 3:8}), [[1,3],[2]])
+        self.assertEqual(group(x=43), [[1,3],[2]])
+        self.assertEqual(group(text='ついに'), [[1,3],[2]])
+        image[38:40,:,:] = 0
+        self.assertEqual(group(), [[1,3],[2]])
+
+    def test_continuation_column_requires_same_enclosed_regular_paragraph(self):
+        import numpy as np
+        from tralens.ocr.types import Text_Group
+
+        image = Image.new('RGB', (245, 201), 'white')
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((18, 8, 215, 187), outline='black', width=3)
+        owners = {i: 91 for i in range(4)}
+
+        def groups(left=70, ending='教えて', score=.96, regions=owners):
+            def column(i, x, text):
+                return Text_Box(i, score, [(x,57),(x+20,57),(x+20,129),(x,129)], text)
+            first = [column(0,145,'本当の'), column(1,120,'理由を'), column(2,95,ending)]
+            pair = [Text_Group(lines, method='region_geometry', direction='vertical')
+                    for lines in (first,[column(3,left,'ください')])]
+            merged = a.join_shared_balloon(pair, np.asarray(image), [], set(), region_ids=regions)
+            return [[b.box_id for b in g.group] for g in merged]
+
+        self.assertEqual(groups(), [[0,1,2,3]])
+        for opts in (dict(left=56), dict(ending='終わり。'), dict(score=.80),
+                     dict(regions={**owners, 3: 98}), dict(regions={0: 91, 1: 91, 2: 91})):
+            self.assertEqual(groups(**opts), [[0,1,2],[3]])
+        draw.line((92, 0, 92, 200), fill='black', width=2)
+        self.assertEqual(groups(), [[0,1,2],[3]])
+
     def test_negative_request_shares_a_balloon_with_its_object(self):
         import numpy as np
         from tralens.ocr.types import Text_Group

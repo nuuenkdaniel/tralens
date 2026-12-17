@@ -34,7 +34,7 @@ def display_counts(rows):
 
 
 def composed_status(row):
-    if row.get('cleanup_method') == 'outlined_sound_group':
+    if row.get('cleanup_method') in ('outlined_sound_group', 'outlined_display', 'brush_display', 'painted_display'):
         return 'aggressive'
     if row.get('removal_fallback',{}).get('status')=='removed_and_placed':
         return 'aggressive'
@@ -368,7 +368,58 @@ def replace_at_source(rgb, bounds, own, blocked, text, font_data, coverage, styl
     return 'aggressive', patch, layer, (x,y), proof, [{'route':'source_local_replacement','cleanup':method}]
 
 
-def source_window(rgb, polygons, members, reserved, native_clean, native_erase, lettering_taken, row, font, style, commit_mask, cleared_sources=None, earlier_patches=None):
+def weak_ink_mask(crop, own, blocked, probability):
+    """Look for well-localized dark lettering surrounded by near-white paper."""
+    if probability is None or crop.shape[0] * crop.shape[1] > 500_000:
+        return None
+    nlabels, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(probability >= 96))
+    if nlabels > 512:
+        return None
+    votes = np.bincount(labels[own], minlength=nlabels)
+    sizes = stats[:, cv2.CC_STAT_AREA]
+    selected = (votes >= 12) & (votes >= .96 * sizes)
+    selected[0] = False
+    if not selected.any():
+        return None
+    body = selected[labels]
+    fraction = body.sum() / max(1, own.sum())
+    if not .04 <= fraction <= .55 or (crop[body].max(1) < 110).mean() < .20:
+        return None
+    mask = p.dilate(body, 2)
+    collar = p.dilate(mask, 4) & ~mask
+    if ((mask & blocked).any() or not collar.any() or (crop[collar].min(1) >= 218).mean() < .95
+            or (np.ptp(crop[body], axis=1) > 24).mean() > .05):
+        return None
+    return mask
+
+
+def repair_paper_ink(crop, erase, own, blocked):
+    """Reject dark bleed from the inpaint boundary on verified plain paper."""
+    clean = cv2.inpaint(crop, np.uint8(erase), 3, cv2.INPAINT_NS)
+    method = 'isolated_dark_ink_on_light_paper'
+    collar = p.dilate(erase, 4) & ~erase
+    if not collar.any() or (collar & blocked).any():
+        return clean, erase, method
+    paper = np.median(crop[collar], axis=0).astype(np.int16)
+    if paper.min() < 235:
+        return clean, erase, method
+    # Only retry where ink runs into the edge of the mask and the first
+    # pass actually replicated that ink. Keep the original mask on texture.
+    fringe = p.dilate(erase, 1) & ~erase
+    dark = crop.max(2) < paper.min() - 55
+    if not (fringe & dark).any() or not (clean[erase].max(1) < paper.min() - 35).any():
+        return clean, erase, method
+    expanded = p.dilate(erase, 2)
+    if (expanded & ~erase & ~own).any():
+        return clean, erase, method
+    outside = collar & ~expanded
+    if not outside.any() or np.max(np.abs(crop[outside] - paper)) > 10:
+        return clean, erase, method
+    clean[expanded] = paper
+    return clean, expanded, 'verified_paper_edge_retry'
+
+
+def source_window(rgb, polygons, members, reserved, native_clean, native_erase, lettering_taken, row, font, style, commit_mask, cleared_sources=None, earlier_patches=None, probability=None, *, expanded=False):
     """Work in source coordinates. A saved cleanplate can receive its own lettering."""
     pts = [pt for k in members for pt in polygons[k]]
     xs,ys = zip(*pts)
@@ -377,6 +428,8 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
     n.require(r>l and b>t,'empty clipped source region')
     window_limit = 512 if 'readability_floor' in style else 256
     pad = min(window_limit,max(64,int(1.8*style['min_size']*math.sqrt(len(row['binding']['text'])))))
+    if expanded:
+        pad = 1024 if 'readability_floor' in style else window_limit
     x,y = max(0,l-pad),max(0,t-pad)
     end,base = min(rgb.width,r+pad),min(rgb.height,b+pad)
     window = (x,y,end,base)
@@ -409,7 +462,28 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
     if (own & other).any():
         blocked = overlap_owners(bounds,members,nearby,own,blocked,protected)
     label = row.get('font_selection', {}).get('display_text', row['binding']['text'])
-    if removed:
+    if row.get('reason_code') == 'uncorroborated_source' and not removed:
+        region = rgb.crop(window)
+        crop = np.asarray(region)
+        erase = weak_ink_mask(crop, own, blocked, probability[roi] if probability is not None else None)
+        if erase is None:
+            # A weak source can enclose an illustration. Cover the fitted label
+            # only if the text mask cannot isolate the original strokes.
+            try:
+                placed = place(region, bounds, own, blocked, label, *font,
+                               {**style, 'max_size': style['min_size']}, protect_artwork=False)
+            except n.ResourceLimit:
+                raise
+            except ValueError:
+                # A dense panel may have room for outlined type but no room
+                # for the larger opaque backing at a normal caption position.
+                patch, letters, proof = compact_lettering.paint(
+                    crop, np.zeros_like(own), bounds, blocked, label, font[0], style,
+                    angle=row.get('source_rotation'))
+                placed = 'caption', patch, letters, (0,0), proof, [{'route':'outlined_source_caption'}]
+            return placed, window, own, blocked, bounds
+        clean, erase, method = repair_paper_ink(crop, erase, own, blocked)
+    elif removed:
         clean = np.asarray(native_clean.crop(window))
         erase = np.zeros_like(own)
         method = 'existing_source_cleanplate'
@@ -456,7 +530,7 @@ def source_window(rgb, polygons, members, reserved, native_clean, native_erase, 
     return ('aggressive',patch,letters,(0,0),proof,[{'route':'compact_source_lettering','cleanup':method}]),window,own,blocked,bounds
 
 
-def display(rgb, raw, units, rows, native_clean, native_text, native_composite, font_data, coverage, style, *, max_displays=MAX_ATTEMPTS, native_erase=None, font_resolver=None, protect_artwork=True, replace_all=False, cleanup_artifacts=None):
+def display(rgb, raw, units, rows, native_clean, native_text, native_composite, font_data, coverage, style, *, max_displays=MAX_ATTEMPTS, native_erase=None, font_resolver=None, protect_artwork=True, replace_all=False, cleanup_artifacts=None, probability=None):
     """Independent post-clean display pass. Failures never roll back native edits."""
     started = time.monotonic()
     shape = (rgb.height,rgb.width)
@@ -498,7 +572,7 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
             continue
         if 'binding' not in row:
             if row.get('source_status') == 'abstained' and (row.get('original_label_retained') or row.get('original_artwork_retained')):
-                row.update(display_status='unchanged',source_visibility='original_retained')
+                row.update(display_status='unchanged', source_visibility='original_relettered' if row.get('relettered_original') else 'original_retained')
             else:
                 row['display_status'] = 'missing'
             continue
@@ -511,7 +585,7 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
         if not replace_all and row.get('reason_code') == 'ruled_table_cell':
             attempt['reason'] = 'target_exceeds_printed_cell'
             continue
-        if row.get('reason_code') in ('evaluation_cap','uncorroborated_source') or (not replace_all and row.get('reason_code')=='runtime_locality'):
+        if row.get('reason_code') == 'evaluation_cap' or (not replace_all and row.get('reason_code') in ('uncorroborated_source','runtime_locality')):
             attempt['reason'] = 'source_validation_or_explicit_evaluation_limit'
             continue
         extra = pixels*(len(row['binding']['member_ids'])+16)+64_000_000
@@ -528,9 +602,15 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
             ox,oy = 0,0
             if replace_all:
                 members = {key(k) for k in row['binding']['member_ids']}
-                placement,window,own,blocked,bounds = source_window(rgb,polygons,members,reserved,native_clean,native_erase,
-                    lettering_taken,row,(font_data,coverage),style,
-                    (cleanup_artifacts or {}).get(f'recovery-final-{i:03d}-commit-mask.png'),cleared_sources,patch_layer)
+                args = (rgb,polygons,members,reserved,native_clean,native_erase,lettering_taken,row,
+                        (font_data,coverage),style,(cleanup_artifacts or {}).get(f'recovery-final-{i:03d}-commit-mask.png'),
+                        cleared_sources,patch_layer,probability)
+                try:
+                    placement,window,own,blocked,bounds = source_window(*args)
+                except compact_lettering.NoLetteringRoom:
+                    # A short label at the edge of a crowded panel can have a
+                    # smaller first search window than the paragraphs around it.
+                    placement,window,own,blocked,bounds = source_window(*args,expanded=True)
                 ox,oy,_,_ = window
                 x,y,right,bottom = bounds
                 x,y,w,h = x+ox,y+oy,right-x,bottom-y
@@ -576,6 +656,8 @@ def display(rgb, raw, units, rows, native_clean, native_text, native_composite, 
                 occupied = np.zeros(shape,bool)
                 occupied[dest] = mask
                 reserved |= p.dilate(occupied,2)
+                if replace_all:
+                    lettering_taken[dest] |= mask
             if len(tiles) < max_displays:
                 tile_bounds = patch.getchannel('A').getbbox() if replace_all else None
                 if tile_bounds:

@@ -17,6 +17,23 @@ from . import test_restoration as fixtures
 
 
 class BestEffortPrimitiveTests(unittest.TestCase):
+    def test_condensed_whole_word_keeps_height_and_clears_the_mask_edge(self):
+        from io import BytesIO
+        from PIL import ImageFont
+        from .font_fixture import synthetic_font
+        font = synthetic_font()
+        text = 'Questions'
+        size = 20
+        width = round(.9*ImageFont.truetype(BytesIO(font),size).getlength(text))
+        field = Image.new('L',(width+16,68))
+        bounds = (8,9,8+width,53)
+        field.paste(255,bounds)
+        layer,proof = b.condensed_dialogue(text,font,n.font_coverage(font),field,bounds,
+                                           dict(min_size=size,max_size=size,readability_floor=size),n.LayoutWork())
+        self.assertEqual((proof['draw_text'],proof['size']), (text,size))
+        self.assertEqual(tuple(proof['ink_bounds']),layer.getchannel('A').getbbox())
+        self.assertFalse(np.asarray(layer.getchannel('A'))[np.asarray(field)==0].any())
+
     def test_uncertain_footprint_is_explicit_and_neighbor_pixels_stay_exact(self):
         yy, xx = np.mgrid[:180, :240]
         pixels = np.repeat(np.where((xx+yy) % 6 < 2, 110, 225)[..., None], 3, axis=2).astype(np.uint8)

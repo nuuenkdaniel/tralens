@@ -304,6 +304,30 @@ def colored_title(rgb, own, protected, hue):
     result[remove]=np.uint8(background)
     return remove,result,np.median(rgb[body],axis=0).astype(int).tolist()
 
+def cover_art_under_title(crop, mask, protected, paper):
+    """Find gaps in the title mask whose visible neighbors continue into painted art."""
+    difference = np.abs(crop.astype(np.int16)-paper).max(2)
+    from .preparation import dilate
+    observed = ~dilate(mask,3) & ~protected
+    art = observed & (difference>50)
+    # Ignore stray punctuation and isolated antialiased flecks on the paper.
+    count,labels,stats,_ = cv2.connectedComponentsWithStats(np.uint8(art))
+    if count>8192:
+        return None
+    keep = stats[:,4] >= max(150,.001*mask.sum())
+    keep[0] = False
+    art = keep[labels]
+    stock = observed & (difference<20)
+    if not art.any() or not stock.any():
+        return None
+    da = cv2.distanceTransform(np.uint8(~art),cv2.DIST_L2,5)
+    dp = cv2.distanceTransform(np.uint8(~stock),cv2.DIST_L2,5)
+    gap = mask & (da < dp+12) & (da < 88)
+    if gap.sum()<max(180,.008*mask.sum()):
+        return None
+    return gap
+
+
 def pale_speedline(crop, own, protected):
     """Separate white letters from a long, straight motion line crossing several glyphs."""
     from . import preparation as p

@@ -26,7 +26,8 @@ INFORMATIONAL_STRUCTURE = frozenset({'automatic_not_human_reviewed', 'complement
     'automatic_terminal_row_hypothesis', 'automatic_vertical_continuation_hypothesis',
     'original_light_lettering_on_dark_surface', 'different_original_lettering_polarity',
     'relative_side_extent_alignment_and_scale', 'missing_kana_and_main_kanji_corroboration',
-    'original_glyph_support_inconclusive', 'horizontal_clause_with_case_particle', 'punctuated_horizontal_heading'})
+    'original_glyph_support_inconclusive', 'horizontal_clause_with_case_particle', 'punctuated_horizontal_heading',
+    'separately_printed_vertical_clause'})
 
 
 def validate_policy(policy):
@@ -44,8 +45,9 @@ def rejection_reasons(unit):
     permitted = WAIVABLE | INFORMATIONAL_STRUCTURE
     # The small pronunciation guide is attached to one measured parent. Only
     # the separately ordered main-column transcript is sent for translation.
-    if (1<len(unit.order)<len(unit.member_ids) and
-            'main_columns_with_corroborated_side_reading' in unit.lexical_reasons):
+    if (len(unit.order)<len(unit.member_ids) and (
+            'small_reading_at_leading_kanji' in unit.lexical_reasons or
+            len(unit.order)>1 and 'main_columns_with_corroborated_side_reading' in unit.lexical_reasons)):
         permitted = permitted | {'tentative_annotation_ownership'}
     reasons.extend('non_waivable_structure:'+r for r in unit.structural_reasons if r not in permitted)
     if unit.selected.origin != 'raw_main_reading':

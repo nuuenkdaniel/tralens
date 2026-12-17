@@ -93,7 +93,7 @@ def _panel_bounds(page, target, fallback):
     return tuple(round(v) for v in (np.array([left, top, end, base]) / scale))
 
 
-def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolbar=False, adjacent=False):
+def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolbar=False, adjacent=False, tight=False, magnify=False):
     """A bounded view around the original target. Neighboring lettering is context only."""
     from PIL import Image
     content = _read_image(image)
@@ -118,6 +118,8 @@ def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolb
             break
     with Image.open(BytesIO(content)) as page:
         pad = min(320, max(72, round(min(page.size)*.15)))
+        if tight:
+            pad = max(2,min(8,round(.06*min(max(xs)-min(xs),max(ys)-min(ys)))))
         if adjacent:
             pad = max(55, int(max(max(xs)-min(xs), max(ys)-min(ys)))+1)
         bounds = (max(0, int(min(xs))-pad), max(0, int(min(ys))-pad),
@@ -129,6 +131,18 @@ def _translation_crop(image, image_hash, detections, unit, *, panel=False, toolb
             bounds = (max(0,round(min(xs)-.45*w)),max(0,round(min(ys)-1.5*h)),
                       min(page.width,round(max(xs)+.45*w)),min(page.height,round(max(ys)+.3*h)))
         view = page.crop(bounds).convert('RGB')
+        if tight and len(unit.member_ids)==1:
+            row = next(d for d in detections if d['source_id']==unit.member_ids[0])
+            if title := (row.get('ocr_metadata') or {}).get('painted_title'):
+                from ..ocr.painted_titles import isolated
+                view = isolated(view,title['paint'])
+        if magnify:
+            scale = min(2.,640/view.width,512/view.height)
+            if scale>1:
+                view = view.resize((max(1,round(view.width*scale)),max(1,round(view.height*scale))),Image.Resampling.LANCZOS)
+        elif tight and max(view.size)<192:
+            scale = min(4,192/max(view.size))
+            view = view.resize((round(view.width*scale),round(view.height*scale)),Image.Resampling.LANCZOS)
         if toolbar:
             view = view.resize((view.width*3,view.height*3),Image.Resampling.LANCZOS)
         view.thumbnail((768,768), Image.Resampling.LANCZOS)
@@ -210,7 +224,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                 allow_fragment_previews=False, review_ocr=False, review_model="qwen3.8:latest",
                 max_review_attempts=4, review_timeout=90, review_runtime=None, cancelled=lambda:False,
                 translation_policy='coverage-first', ocr_detect=None, ocr_refine=None, translation_context='isolated', source_localization=False,
-                luna_mode=None, related_pages=(), source_language="ja", ocr_cpu_threads=1):
+                luna_mode=None, related_pages=(), source_language="ja", ocr_cpu_threads=1, mask_for_reading=None):
     """Injected OCR factory is workflow-owned; an injected translation runtime is caller-owned.
 
     Invalid arguments/paths are rejected before creating any engine. Runtime/engine
@@ -417,6 +431,23 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                         discovery_result['repeated_check'] = {'error':str(error)[:512]}
                     assert_source()
+                if luna_mode == 'reviewed' and state['attempts']+1 < max_attempts:
+                    from . import fragment_review
+                    batch = next(iter(getattr(engine,'automatic_unit_proposals',())),None)
+                    groups = fragment_review.clusters(batch) if batch else []
+                    if groups:
+                        if cancelled():
+                            raise KeyboardInterrupt('cancelled before fragment review')
+                        assert_source()
+                        state['attempts'] += 1
+                        persist()
+                        try:
+                            hints = fragment_review.read(groups,image,model,timeout,style.source_language)
+                            assert_source()
+                            discovery_result['joins'] = fragment_review.apply(engine,image,hints)
+                        except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+                            discovery_result['fragment_error'] = str(error)[:512]
+                        assert_source()
             if ocr_refine is not None:
                 ocr_refine(engine, output=output)
             if source_localization:
@@ -628,7 +659,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                         state["settings"]["provider"] = type(provider).__name__
                         translator = PreviewTranslator(counted, model=model, profile=capability,
                             max_attempts=1, timeout=timeout, generation_options=options,single_rendition=True,terminology_units=units,
-                            page_context=translation_context == "sound-effects",
+                            page_context=translation_context == "sound-effects", mask_for_reading=mask_for_reading,
                             table_cells=(p.proposal_id for p in batch.proposals if p.grouping_method=="separate_printed_table_rows"),
                             context_crop=lambda unit, **crop_options: _translation_crop(image,image_hash,state["ocr"]["raw_detections"][0],unit,**crop_options))
                     counted.record = record

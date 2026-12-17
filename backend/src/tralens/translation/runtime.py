@@ -340,7 +340,7 @@ def make_payload(request, profile, *, images=()):
 
 class PreviewTranslator:
     def __init__(self, runtime, *, model="qwen3.8:latest", profile=GENERALIST,
-                 max_attempts=1, timeout=60.0, generation_options=GenerationOptions(), single_rendition=False, terminology_units=(), context_crop=None, page_context=False, table_cells=()):
+                 max_attempts=1, timeout=60.0, generation_options=GenerationOptions(), single_rendition=False, terminology_units=(), context_crop=None, page_context=False, table_cells=(), mask_for_reading=None):
         if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
             raise ValueError("max_attempts must be 1..3")
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -356,6 +356,7 @@ class PreviewTranslator:
         self.terminology_units=tuple(terminology_units)
         self.context_crop = context_crop
         self.page_context = page_context
+        self.mask_for_reading = mask_for_reading
         self.table_cells = frozenset(table_cells)
 
     def translate(self, request, *, cancelled=lambda: False, images=(), observe=None):
@@ -480,18 +481,47 @@ class PreviewTranslator:
                     message = payload["messages"][0]
                     message["content"] = message["content"].replace("Please translate the following",
                                                                     guide + "Please translate the following", 1)
+                if (korean and self.page_context and self.single_rendition and self.model=='translategemma:27b'
+                        and request.style.target_language in ('en','English')):
+                    from .rendition import korean_address_prompt
+                    cue = korean_address_prompt(text,(u.selected.text for u in self.terminology_units if u.page_json==target.page_json))
+                    if cue:
+                        payload['messages'][0] = {'role':'user','content':cue}
+                        payload['format'] = {'type':'object','required':['english'],'additionalProperties':False,
+                            'properties':{'english':{'type':'string','minLength':1,'maxLength':90}}}
+                        rendition_evidence['korean_address_set'] = True
+                if (not korean and self.page_context and self.context_crop
+                        and self.model in ('translategemma:12b','translategemma:27b')
+                        and request.style.target_language in ('en','English')):
+                    from .rendition import chinese_display_effect
+                    if chinese_display_effect(target):
+                        png,bounds,_ = self.context_crop(target,tight=True,magnify=True)
+                        payload['messages'][0] = {'role':'user',
+                            'content':('Read the large expressive Chinese lettering. It is printed in a comic, with '
+                                'stylized sound effects. Translate its sound or utterance. Give only one printable '
+                                'sound or phrase in English.'),
+                            'images':[base64.b64encode(png).decode('ascii')]}
+                        payload['format'] = {'type':'object','required':['english'],'additionalProperties':False,
+                            'properties':{'english':{'type':'string','minLength':1,'maxLength':24}}}
+                        rendition_evidence['chinese_display_lettering'] = True
+                        rendition_evidence['context_crop'] = {'bounds':bounds,'sha256':hashlib.sha256(png).hexdigest()}
             if (self.page_context and self.single_rendition and self.model in ("translategemma:12b","translategemma:27b")
                     and self.profile.specialist_chat and not fragment and not alternate
                     and request.style.source_language in ('Japanese', 'ja') and request.style.target_language in ('English', 'en')
                     and self.terminology_units and request.mode == 'A'):
                 unit = request.units[0]
                 source = unit.selected.text
+                from .rendition import repeated_latin_initial, scene_without_lettering
+                if self.mask_for_reading and scene_without_lettering(unit, self.terminology_units, self.mask_for_reading):
+                    outcome = UnitOutcome(unit.unit_id, 'abstained', '', ('visual_non_text',), 'unverified', unit.selected_revision)
+                    return result('abstained', outcomes=(outcome,), attempts=0)
                 from ..ocr.types import is_credit_list, is_printed_literal, is_printed_number, is_printed_punctuation, menu_shortcuts, printed_latin_lines
                 if is_credit_list(source) or is_printed_literal(source) or is_printed_punctuation(source) or is_printed_number(source):
                     outcome = UnitOutcome(unit.unit_id, 'abstained', '', ('original_lettering',), 'unverified', unit.selected_revision)
                     return result('abstained', outcomes=(outcome,), attempts=0)
                 if (unit.selected.origin=='raw_main_reading' and
-                        printed_latin_lines(source,strict_json(unit.selected.evidence_json))):
+                        (printed_latin_lines(source,strict_json(unit.selected.evidence_json))
+                         or repeated_latin_initial(unit,self.terminology_units))):
                     outcome = UnitOutcome(unit.unit_id, "abstained", "", ("already_latin_lettering",), "unverified", unit.selected_revision)
                     return result("abstained", outcomes=(outcome,), attempts=0)
                 # Short detached effects describe their immediate drawing. Injecting them into
@@ -668,6 +698,16 @@ class PreviewTranslator:
                         +source[:1]+'、'+source[1:])
                 if unit.selected.origin=='raw_main_reading' and 'colored_word' in unit.selected.evidence_json:
                     message['content'] = COVER_TITLE_GUIDE+' Letter only the title: '+source
+                if self.context_crop and 'painted_title' in unit.selected.evidence_json:
+                    png,bounds,_ = self.context_crop(unit,tight=True)
+                    message['images'] = [base64.b64encode(png).decode('ascii')]
+                    from .rendition import painted_title_name, painted_title_prompt
+                    proof = strict_json(unit.selected.evidence_json)[0]
+                    title = strict_json(proof['metadata_json'])['painted_title']
+                    message['content'] = painted_title_prompt(source,title,nearby)
+                    if name := painted_title_name(source,title,nearby):
+                        rendition_evidence['corroborated_title_spelling'] = name
+                    rendition_evidence['context_crop'] = {'bounds':bounds,'sha256':hashlib.sha256(png).hexdigest()}
                 if prompt := self_contained_prompt(source,nearby):
                     message['content'] = prompt
                     rendition_evidence['self_contained_prompt'] = True
@@ -675,6 +715,9 @@ class PreviewTranslator:
                     message['content'] = (f'The handwritten Japanese adverb {source} labels a movement. Look at the '
                         'nearby person or object. Give the short action effect an English comic would print. '
                         'Use the base form for a verb. Output only the lettering.')
+                if 'printed_reference_mark' in unit.lexical_reasons:
+                    from .rendition import REFERENCE_GUIDE
+                    message['content'] = REFERENCE_GUIDE+' '+message['content']
                 if unit.selected.origin=='raw_main_reading' and 'printed_annotation' in unit.selected.evidence_json:
                     from .rendition import annotation_guide
                     native=strict_json(unit.selected.evidence_json)
@@ -913,6 +956,14 @@ class PreviewTranslator:
                 except ValueError as error:
                     return result('failed',failure='invalid_output',detail=str(error),attempts=attempts,
                                   generation_seconds=time.monotonic()-started)
+            if rendition_evidence.get('chinese_display_lettering') or rendition_evidence.get('korean_address_set'):
+                try:
+                    text = strict_json(text)['english']
+                    if not isinstance(text,str) or not 1<=len(text.strip())<=(90 if rendition_evidence.get('korean_address_set') else 24) or not text.isprintable():
+                        raise ValueError('invalid English display lettering')
+                except (ValueError,TypeError,KeyError) as error:
+                    return result('failed',failure='invalid_output',detail=str(error),attempts=attempts,
+                                  generation_seconds=time.monotonic()-started)
             if 'reaction_beat' in rendition_evidence:
                 try:
                     text=rendition.reaction_beat(text,rendition_evidence['reaction_beat'])
@@ -1004,6 +1055,20 @@ class PreviewTranslator:
                                 'adjacent_punctuation': punctuation}
                         retry_payload = rendition.payload(payload,retry_policy,request.units[0].selected.text,
                             term=short_read or banner_term,punctuation=punctuation,scene=nearby,choices=senses)
+                        tight_label = retry_policy == rendition.EXCESS_DIALOGUE and self.context_crop is not None
+                        if tight_label:
+                            png, bounds, _ = self.context_crop(unit,tight=True)
+                            rendition_evidence['context_crop'] = {'bounds':bounds,'sha256':hashlib.sha256(png).hexdigest()}
+                            retry_payload['messages'][0] = {'role':'user',
+                                'content':('Read only the short label in this image. Copy the visible text into source. '
+                                    'For english give only the concise English lettering. If the visible text '
+                                    'is already Latin lettering or a numeral, copy it exactly. Do not describe the image.'),
+                                'images':[base64.b64encode(png).decode('ascii')]}
+                            retry_payload['format'] = {'type':'object','required':['source','english'],
+                                'additionalProperties':False, 'properties':{
+                                    'source':{'type':'string','minLength':1,'maxLength':12},
+                                    'english':{'type':'string','minLength':1,'maxLength':32,
+                                        'pattern':"^(?:[0-9]{1,3}|[A-Za-z][A-Za-z0-9 ’'!?.,…-]{0,28})$"}}}
                         if gloss_artwork:
                             retry_payload['messages'][0]['content'] += ' The target is printed on the object at the center of this image. Choose the shortest of the equally fitting meanings for this small inscription.'
                         if gloss_artwork or retry_policy in rendition.VISUAL_POLICIES:
@@ -1014,6 +1079,36 @@ class PreviewTranslator:
                         failed=notify({'attempt':attempts,'status':'response','purpose':retry_policy,'response_json':raw})
                         if failed is not None:return failed
                         candidate=candidate.text if isinstance(candidate,Generation) else candidate
+                        if tight_label:
+                            try:
+                                reread = strict_json(candidate)
+                            except (ValueError,TypeError):
+                                reread = {}
+                            if not isinstance(reread,dict):
+                                reread = {}
+                            reading = reread.get('source')
+                            candidate = reread.get('english')
+                            if isinstance(reading,str) and 0<len(reading.strip())<=12:
+                                rendition_evidence['crop_reading'] = reading
+                            else:
+                                candidate = None
+                            original_lettering = rendition.original_short_latin(unit,reading,candidate)
+                            if not original_lettering and not (isinstance(candidate,str) and
+                                    rendition.candidate_matches(retry_policy,primary,candidate,unit.selected.text)):
+                                # The remote call finished, but its image reading could not be used.
+                                # Give the measured source one independent, text-only translation.
+                                remaining = self.timeout-(time.monotonic()-started)
+                                if remaining <= 1 or cancelled():
+                                    raise ValueError('short label translation deadline or cancellation')
+                                attempts += 1
+                                fallback = rendition.payload(payload,retry_policy,unit.selected.text)
+                                candidate = self.runtime.generate(model=self.model,payload=fallback,timeout=remaining)
+                                raw = candidate.response_json if isinstance(candidate,Generation) else canonical({'text':candidate})
+                                failed = notify({'attempt':attempts,'status':'response','purpose':'short_label_text','response_json':raw})
+                                if failed is not None:
+                                    return failed
+                                candidate = candidate.text if isinstance(candidate,Generation) else candidate
+                                rendition_evidence['text_only_retry'] = True
                         if retry_policy == rendition.CONTEXT_GLOSS:
                             candidate = strict_json(candidate)['sense']
                         if retry_policy == rendition.FACIAL_MOTION:
@@ -1059,6 +1154,12 @@ class PreviewTranslator:
                             if failed is not None:
                                 return failed
                             candidate = revised.text if isinstance(revised,Generation) else revised
+                        if tight_label and original_lettering and not cancelled():
+                            outcome = UnitOutcome(unit.unit_id, 'abstained', '', ('original_lettering',),
+                                                  'unverified', unit.selected_revision)
+                            rendition_evidence.update(candidate_translation=candidate,selected='visible_original')
+                            return result('abstained',outcomes=(outcome,),attempts=attempts,
+                                          generation_seconds=time.monotonic()-started)
                         rendition_evidence['candidate_translation']=candidate
                         if (isinstance(candidate,str) and candidate.strip() and len(candidate)<=self.generation_options.max_output_chars
                                 and (retry_policy != rendition.BORROWED or not rendition.borrowed_name(request.units[0].selected.text,candidate,nearby))
@@ -1069,6 +1170,9 @@ class PreviewTranslator:
                         failed=notify({'attempt':attempts,'status':'rendition_retry_failed',
                             'purpose':retry_policy,'response_json':getattr(error,'response_json',None)})
                         if failed is not None:return failed
+            if retry_policy == rendition.EXCESS_DIALOGUE and rendition_evidence.get('selected')=='primary':
+                return result('failed',failure='invalid_output',detail='short label produced unrelated dialogue',
+                              attempts=attempts,generation_seconds=time.monotonic()-started)
             try:
                 if not isinstance(text, str):
                     raise ValueError("runtime must return text")
@@ -1084,7 +1188,11 @@ class PreviewTranslator:
                         raise ValueError("empty specialist translation")
                     if (self.page_context and not fragment and not alternate and request.style.source_language in ('ja','Japanese')
                             and request.style.target_language in ('en','English')):
+                        text = rendition_evidence.get('corroborated_title_spelling') or text
                         text = rendition.printed_cadence(request.units[0].selected.text,text,unit=request.units[0])
+                    elif (self.page_context and not fragment and not alternate
+                          and request.style.target_language in ('en','English')):
+                        text = rendition.plain_lettering(request.units[0].selected.text,text)
                     if printed_name:
                         family,given = printed_name
                         text = f'{text.rstrip()}\n{given} {family}'

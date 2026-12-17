@@ -230,6 +230,56 @@ class Budget:
     def available(self):return self.calls<self.maximum_calls and self.seconds<self.maximum_seconds
 
 
+def wide_lama(backend, source, binding, bounds, crop, inference, commit, protected, budget):
+    """Repair a wide painted region in overlapping native-resolution windows."""
+    h,w = commit.shape
+    if (source is None or backend is None or max(h,w)<=512 or max(h,w)>896
+            or not budget.available()):
+        return None
+    if backend.config.get('backend')=='auto':
+        config = backend.config['models'].get('lama')
+        if not config:
+            return None
+        backend = LocalReconstruction(config,backend.worker)
+    if backend.config.get('backend')!='lama-onnx-512':
+        return None
+    tiles = [(x,y,min(x+512,w),min(y+512,h)) for y in sorted({0,max(0,h-512)})
+             for x in sorted({0,max(0,w-512)}) if commit[y:y+512,x:x+512].any()]
+    if not tiles or len(tiles)>budget.maximum_calls-budget.calls:
+        return None
+    accum = np.zeros(crop.shape,np.float32)
+    weights = np.zeros(commit.shape,np.float32)
+    revisions = []
+    started = time.monotonic()
+    try:
+        for x,y,r,b in tiles:
+            seconds = budget.maximum_seconds-budget.seconds-(time.monotonic()-started)
+            if seconds <= 0:
+                return None
+            area = np.s_[y:b,x:r]
+            part = crop[area]
+            masks = inference[area],commit[area],protected[area]
+            coords = [bounds[0]+x,bounds[1]+y,bounds[0]+r,bounds[1]+b]
+            req = request(source,binding,coords,part,*masks,attempt=0,model=model_identity(backend.config))
+            budget.calls += 1
+            result = backend.reconstruct(req,part,*masks,timeout=min(seconds,req['limits']['seconds']))
+            repaired = compose(req,part,*masks,result)
+            # Prefer the prediction with more real context at internal tile edges.
+            xx = np.arange(r-x); yy = np.arange(b-y)
+            wx = np.minimum(xx+1 if x else 64, r-x-xx if r<w else np.full(r-x,64))
+            wy = np.minimum(yy+1 if y else 64, b-y-yy if b<h else np.full(b-y,64))
+            weight = np.minimum(wy[:,None],wx[None,:]).clip(1,64)*masks[1]
+            accum[area] += repaired*weight[:,:,None]
+            weights[area] += weight
+            revisions.append(req['revision'])
+    finally:
+        budget.seconds += time.monotonic()-started
+    require(np.all(weights[commit]>0),'tiled reconstruction failed to cover source ink')
+    output = crop.copy()
+    output[commit] = np.rint(accum[commit]/weights[commit,None]).astype(np.uint8)
+    return output,revisions
+
+
 class CudaOutOfMemory(RuntimeError):
     pass
 
@@ -330,6 +380,10 @@ class LocalReconstruction:
                 from ..ocr.chapter_session import release_gpu
                 release_gpu()
                 worker = worker.with_name('sdxl_worker.py')
+                # Numeric Compose users may have no passwd entry. PyTorch's
+                # default cache name looks it up even during eager inference.
+                cache_root = Path(env.get('XDG_CACHE_HOME') or directory)
+                env.setdefault('TORCHINDUCTOR_CACHE_DIR', str(cache_root / 'torchinductor'))
             elif self.config.get('device') == 'cuda':
                 env['CUDA_CACHE_PATH'] = str(lama_cuda_cache())
             else:
@@ -500,7 +554,7 @@ def review_outline(router, req, result, crop, inference, commit, protected, budg
     return req, inference, result
 
 
-def region_backend(backend, crop, mask):
+def region_backend(backend, crop, mask, *, prefer_structure=False):
     """Choose using only surviving pixels immediately around the lettering."""
     if backend is None or backend.config.get('backend') != 'auto':
         return backend
@@ -524,7 +578,8 @@ def region_backend(backend, crop, mask):
         # Prefer structure completion for ink and screen tones. Diffusion is
         # reserved for broad holes amid varied paint without strong contours.
         width = cv2.distanceTransform(binary, cv2.DIST_L2, 3).max()
-        if (width >= 5 and np.median(np.ptp(pixels, axis=1)) >= 20
+        if (not (prefer_structure and 'lama' in models) and width >= 5
+                and np.median(np.ptp(pixels, axis=1)) >= 20
                 and spread >= 32 and edge_fraction < 0.10 and 'sdxl' in models):
             choice = 'sdxl'
     if choice == 'sdxl':
