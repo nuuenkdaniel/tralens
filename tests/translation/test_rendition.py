@@ -647,6 +647,34 @@ class SingleRendition(unittest.TestCase):
                 self.assertEqual(result.status,'failed')
                 self.assertFalse(result.translations)
 
+    def test_weak_overlapping_marks_need_an_independent_empty_mask(self):
+        import numpy as np
+        from types import SimpleNamespace
+
+        mask = np.zeros((200, 320), np.uint8)
+        def reading(identity, text, confidence=.29, reason='neighbor_overlap'):
+            lines = [dict(status='review', reason=reason, confidence=confidence, text=c,
+                          polygon=[[i,20],[i+140,20],[i+140,150],[i,150]])
+                     for i, c in zip(range(30, 300, 85), text)]
+            return SimpleNamespace(page_json='p', unit_id=identity, member_ids=tuple(range(len(text))),
+                                   structural_reasons=('unknown_region_ownership',),
+                                   selected=SimpleNamespace(origin='raw_main_reading', text=text,
+                                                            evidence_json=json.dumps(lines)))
+        marks = reading(1, 'L木')
+        def check(target=marks, *peers):
+            return rendition.scene_without_lettering(target, peers, lambda:mask)
+        self.assertTrue(check(marks, reading(2, '1')))
+        for text in ('木', '木立', 'ザッ', 'ドン', 'X音ッ', 'FX'):
+            self.assertFalse(check(reading(1, text)))
+        self.assertFalse(check(reading(1, 'A木', .84)))
+        self.assertFalse(check(reading(1, 'A木', reason='recognized')))
+        self.assertFalse(check(marks, reading(2, '何', .94)))
+        self.assertFalse(check(marks, reading(2, 'もう一度')))
+        mask[48, 120] = 90
+        self.assertFalse(check())
+        mask[48:96, 101:123] = 24
+        self.assertFalse(check())
+
     def test_repeated_latin_initial_requires_independent_page_evidence(self):
         from types import SimpleNamespace
         def printed(box_id,source,score,page='a'):

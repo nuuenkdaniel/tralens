@@ -224,7 +224,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                 allow_fragment_previews=False, review_ocr=False, review_model="qwen3.8:latest",
                 max_review_attempts=4, review_timeout=90, review_runtime=None, cancelled=lambda:False,
                 translation_policy='coverage-first', ocr_detect=None, ocr_refine=None, translation_context='isolated', source_localization=False,
-                luna_mode=None, related_pages=(), source_language="ja", ocr_cpu_threads=1):
+                luna_mode=None, related_pages=(), source_language="ja", ocr_cpu_threads=1, mask_for_reading=None):
     """Injected OCR factory is workflow-owned; an injected translation runtime is caller-owned.
 
     Invalid arguments/paths are rejected before creating any engine. Runtime/engine
@@ -659,7 +659,7 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                         state["settings"]["provider"] = type(provider).__name__
                         translator = PreviewTranslator(counted, model=model, profile=capability,
                             max_attempts=1, timeout=timeout, generation_options=options,single_rendition=True,terminology_units=units,
-                            page_context=translation_context == "sound-effects",
+                            page_context=translation_context == "sound-effects", mask_for_reading=mask_for_reading,
                             table_cells=(p.proposal_id for p in batch.proposals if p.grouping_method=="separate_printed_table_rows"),
                             context_crop=lambda unit, **crop_options: _translation_crop(image,image_hash,state["ocr"]["raw_detections"][0],unit,**crop_options))
                     counted.record = record

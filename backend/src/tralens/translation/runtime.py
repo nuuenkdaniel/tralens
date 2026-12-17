@@ -340,7 +340,7 @@ def make_payload(request, profile, *, images=()):
 
 class PreviewTranslator:
     def __init__(self, runtime, *, model="qwen3.8:latest", profile=GENERALIST,
-                 max_attempts=1, timeout=60.0, generation_options=GenerationOptions(), single_rendition=False, terminology_units=(), context_crop=None, page_context=False, table_cells=()):
+                 max_attempts=1, timeout=60.0, generation_options=GenerationOptions(), single_rendition=False, terminology_units=(), context_crop=None, page_context=False, table_cells=(), mask_for_reading=None):
         if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
             raise ValueError("max_attempts must be 1..3")
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -356,6 +356,7 @@ class PreviewTranslator:
         self.terminology_units=tuple(terminology_units)
         self.context_crop = context_crop
         self.page_context = page_context
+        self.mask_for_reading = mask_for_reading
         self.table_cells = frozenset(table_cells)
 
     def translate(self, request, *, cancelled=lambda: False, images=(), observe=None):
@@ -510,7 +511,10 @@ class PreviewTranslator:
                     and self.terminology_units and request.mode == 'A'):
                 unit = request.units[0]
                 source = unit.selected.text
-                from .rendition import repeated_latin_initial
+                from .rendition import repeated_latin_initial, scene_without_lettering
+                if self.mask_for_reading and scene_without_lettering(unit, self.terminology_units, self.mask_for_reading):
+                    outcome = UnitOutcome(unit.unit_id, 'abstained', '', ('visual_non_text',), 'unverified', unit.selected_revision)
+                    return result('abstained', outcomes=(outcome,), attempts=0)
                 from ..ocr.types import is_credit_list, is_printed_literal, is_printed_number, is_printed_punctuation, menu_shortcuts, printed_latin_lines
                 if is_credit_list(source) or is_printed_literal(source) or is_printed_punctuation(source) or is_printed_number(source):
                     outcome = UnitOutcome(unit.unit_id, 'abstained', '', ('original_lettering',), 'unverified', unit.selected_revision)

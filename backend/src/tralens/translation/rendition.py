@@ -430,6 +430,43 @@ def contains_loanword(target, term):
     return bool(term and re.search(r'\b'+re.escape(term)+r'(?:s|es|ed|ing|d)?\b',undashed,re.I))
 
 
+def scene_without_lettering(unit, peers, mask_for_reading):
+    """Check isolated, overlapping OCR guesses against the independent text mask.
+
+    A lone character or sound, a supported stroke, or any readable page
+    context keeps its normal translation path. Never discard a translation.
+    """
+    if (unit.selected.origin != 'raw_main_reading' or not 2 <= len(unit.member_ids) <= 4
+            or 'unknown_region_ownership' not in unit.structural_reasons
+            or len(unit.selected.text) != len(unit.member_ids)
+            or not re.search('[A-Za-z0-9]', unit.selected.text)
+            or not re.search('[一-鿿]', unit.selected.text) or re.search('[ぁ-ヺ]', unit.selected.text)):
+        return False
+    from .contracts import strict_json
+    lines = strict_json(unit.selected.evidence_json)
+    if (len(lines) != len(unit.member_ids) or any(
+            line.get('reason') != 'neighbor_overlap' or line.get('status') != 'review'
+            or len(line.get('text', '')) != 1 or line.get('confidence', 1) >= .5 for line in lines)):
+        return False
+    for other in peers:
+        if other.page_json != unit.page_json or other.unit_id == unit.unit_id:
+            continue
+        if (other.selected.origin != 'raw_main_reading' or len(other.selected.text) > 1
+                or any(r.get('confidence', 1) >= .5 for r in strict_json(other.selected.evidence_json))):
+            return False
+    points = [p for line in lines for p in line['polygon']]
+    xs, ys = zip(*points)
+    l, t, r, b = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+    if min(r-l, b-t) < 96 or min(l, t) < 0:
+        return False
+    mask = mask_for_reading()
+    if b >= mask.shape[0] or r >= mask.shape[1]:
+        return False
+    # Large artwork can carry a few isolated low-probability speckles.
+    area = mask[t:b+1, l:r+1]
+    return int(area.max()) < 52 and int((area > 20).sum()) < .001 * area.size
+
+
 def repeated_latin_initial(unit, peers):
     """Two independent, confident readings can identify a repeated printed initial."""
     from .contracts import strict_json
