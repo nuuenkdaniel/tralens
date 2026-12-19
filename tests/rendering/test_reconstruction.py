@@ -214,6 +214,26 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(rec.BindingError):
                 review(rec.Budget())
 
+    def test_wide_lama_shares_nearly_identical_tiles_only_with_clear_margins(self):
+        backend = rec.LocalReconstruction({'backend':'lama-onnx-512'})
+        binding = {'member_ids':[1], 'request_revision':'x', 'text':'Bang!'}
+        for h, w in ((80, 514), (526, 80), (530, 530)):
+            crop = np.full((h, w, 3), 180, np.uint8)
+            mask = np.zeros((h, w), bool)
+            mask[25:-25, 25:-25] = True
+            args = (backend, {'size':[w, h]}, binding, [0, 0, w, h], crop, mask, mask, np.zeros_like(mask))
+            def predict(req, original, *_masks, timeout):
+                self.assertEqual(original.shape[:2], (min(h, 512), min(w, 512)))
+                return {'request_revision':req['revision'], 'pixels':np.zeros_like(original)}
+            with patch.object(rec.LocalReconstruction, 'reconstruct', side_effect=predict) as worker:
+                result, revisions = rec.wide_lama(*args, rec.Budget(maximum_calls=1))
+                self.assertEqual(len(revisions), 1)
+                np.testing.assert_array_equal(result[~mask], crop[~mask])
+                self.assertFalse(result[mask].any())
+                mask[0, 0] = True
+                self.assertIsNone(rec.wide_lama(*args, rec.Budget(maximum_calls=1)))
+                worker.assert_called_once()
+
     def test_wide_lama_feathers_native_requests_and_never_commits_a_partial_result(self):
         crop = np.full((80, 720, 3), 180, np.uint8)
         protected = np.zeros(crop.shape[:2], bool)
