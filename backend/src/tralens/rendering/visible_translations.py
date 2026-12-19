@@ -268,12 +268,16 @@ def preserve_crossing_rules(crop, plate, erase, paper):
 
 def source_cleanplate(crop, source, protected, *, short_effect):
     from .aggressive import cheap
+    from .source_support import screened_print
 
     erase = p.dilate(source, 2) & ~protected
     n.require(erase.any() and (~erase).any(), 'no local source or background available')
     outlined = outlined_color_plate(crop, source, protected) if short_effect else None
     if outlined is not None:
         return outlined
+    screened = screened_print(crop,source,protected)
+    if screened is not None:
+        return screened
     # Carry a high-contrast stroke through a clipped box edge if the connected
     # component still fits the lettering scale and belongs mainly to this source.
     color = np.median(crop[erase],axis=0)

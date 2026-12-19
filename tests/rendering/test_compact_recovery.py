@@ -38,6 +38,14 @@ class CompactRecovery(unittest.TestCase):
         self.assertEqual(changed['resolved_style']['fill'], [255,255,255])
         bg[:,20:] = 200
         self.assertIs(aggressive.contrast_on_plate(tile,proof,bg)[0],tile)
+        bg[:] = 30
+        bg[:, ::2] = 150
+        self.assertIs(aggressive.contrast_on_plate(tile,proof,bg)[0],tile)
+        white, _ = aggressive.contrast_on_plate(tile,proof,bg,screened=True)
+        self.assertEqual(white.getpixel((20,14)), (255,255,255,255))
+        self.assertEqual(white.getchannel('A').tobytes(),tile.getchannel('A').tobytes())
+        bg[:, ::2] = 230
+        self.assertIs(aggressive.contrast_on_plate(tile,proof,bg,screened=True)[0],tile)
 
     def test_compact_retry_checks_actual_ink_on_mixed_background(self):
         from tralens.rendering.compact_lettering import letters

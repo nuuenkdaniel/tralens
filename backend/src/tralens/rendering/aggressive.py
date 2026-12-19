@@ -1030,7 +1030,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             hollow_inference = None
             if len(ids) == 1 and probability is not None:
                 mark = geometry.raw[(type(ids[0]).__name__, ids[0])]
-                if mark.get('reason') == 'corroborated_outlined_run':
+                if mark.get('ocr_metadata',{}).get('outlined_run'):
                     from ..ocr import outlined_run
                     anchor = outlined_run.original_anchor(mark.get('ocr_metadata'), x, y, own.shape)
                     strokes = outlined_run.strokes(crop, own, protected, anchor)
@@ -1724,6 +1724,12 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             elif job['probability'] is not None:
                 inference,context=source_support.inference_context(mask,job['probability'])
             candidate,method = cheap(crop,mask,protected,job['wrapped_aside'] or job['mask_note'])
+            if (entry['mask_evidence'].get('polarity') == 'light_ink' and name.startswith(source_support.POLICY)
+                    and backend is not None and backend.config.get('backend') == 'auto'):
+                screened = source_support.screened_print(crop, job['own'], protected)
+                if screened is not None:
+                    candidate, mask, method = screened
+                    inference, context = mask, None
             if name=='white_print_across_motion' and (backend is None or backend.config.get('backend')=='auto'):
                 # Reconstruct through the full glyph, then commit around the
                 # surviving speed line so its original white pixels stay sharp.
@@ -1820,7 +1826,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     method = 'dominant_surface_fill'
             # Several narrow letters can form a single broad mask after
             # closing. Preserve shading across the strokes with LaMa if available.
-            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(
+            selected = None if method in ('local_painted_strokes','printed_menu_surface','screened_print') else rec.region_backend(
                 backend, crop, inference, prefer_structure=bool(entry['mask_evidence'].get('shaded_strokes')))
             req=rec.request(source,row['binding'],job['bounds'],crop,inference,mask,protected,attempt=round_index,
                 model=rec.model_identity(selected.config) if selected else None)
@@ -1912,7 +1918,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             signals=assess(crop,candidate,mask,job['predicted'],protected)
             attempt['assessment']=signals;entry['attempts'].append(attempt)
             artifacts[prefix+'-cleanplate.png']=Image.fromarray(candidate)
-            priority={'measured_gradient_fill':0,'measured_uniform_fill':0,'dominant_surface_fill':0,'printed_menu_surface':0,'learned_lama':1,'learned_sdxl':1,'local_painted_strokes':1,'outlined_handwriting_fill':1,'classical_shiftmap':1,'classical_telea_unverified':2}[method]
+            priority={'measured_gradient_fill':0,'measured_uniform_fill':0,'dominant_surface_fill':0,'printed_menu_surface':0,'screened_print':0,'learned_lama':1,'learned_sdxl':1,'local_painted_strokes':1,'outlined_handwriting_fill':1,'classical_shiftmap':1,'classical_telea_unverified':2}[method]
             # Residual evidence precedes footprint cost. Do not optimize smoothness
             # or claim an aesthetic oracle; a valid learned result precedes cheap
             # classical output on equally complete masks.
@@ -2280,7 +2286,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry['layout'] = job['proof']
         plate[y:b,x:r][mask]=candidate[mask];erase[y:b,x:r]|=mask;layout[y:b,x:r]|=local_alpha
         if 'readability_floor' in style and not row.get('effect_style'):
-            layer,job['proof'] = contrast_on_plate(layer, job['proof'], plate[y:b,x:r])
+            layer,job['proof'] = contrast_on_plate(layer, job['proof'], plate[y:b,x:r],
+                                                    screened=method == 'screened_print')
             entry['layout'] = job['proof']
         new_text.alpha_composite(layer,dest=(x,y));alpha[y:b,x:r]|=local_alpha
         occupied=mask|local_alpha
@@ -2294,7 +2301,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             best_effort={'warnings':['Bounded aggressive removal may damage local artwork; reconstructed pixels are speculative.']})
         artifacts[f'recovery-{i:03d}-text.png']=layer
         summary[{'learned_lama':'selected_learned','learned_sdxl':'selected_learned','classical_telea_unverified':'selected_classical','classical_shiftmap':'selected_classical','local_painted_strokes':'selected_classical',
-            'measured_gradient_fill':'selected_fill','printed_menu_surface':'selected_fill','outlined_handwriting_fill':'selected_fill','measured_uniform_fill':'selected_fill','dominant_surface_fill':'selected_fill'}[method]]+=1
+            'screened_print':'selected_classical','measured_gradient_fill':'selected_fill','printed_menu_surface':'selected_fill','outlined_handwriting_fill':'selected_fill','measured_uniform_fill':'selected_fill','dominant_surface_fill':'selected_fill'}[method]]+=1
     final_clean=Image.fromarray(plate);composite=Image.alpha_composite(final_clean.convert('RGBA'),new_text).convert('RGB')
     rec.require(np.array_equal(plate[initial_reserved],native_plate[initial_reserved]),'recovery overwrote committed cleanup')
     rec.require(np.array_equal(np.asarray(new_text)[initial_reserved],native_text[initial_reserved]),'recovery overwrote accepted English')
@@ -2303,7 +2310,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
     return rows,final_clean,new_text,composite,erase,layout,artifacts,summary
 
 
-def contrast_on_plate(layer, proof, plate):
+def contrast_on_plate(layer, proof, plate, *, screened=False):
     """Choose ordinary black or white dialogue ink from the background under its strokes."""
     style = proof.get('resolved_style', {})
     fill = style.get('fill')
@@ -2316,7 +2323,10 @@ def contrast_on_plate(layer, proof, plate):
     # A mixed panel already benefits from the opposite-color outline. Switch
     # only when most letter interiors would disappear against the cleanplate.
     tones = cv2.cvtColor(plate, cv2.COLOR_RGB2GRAY)[core].astype(np.int16)
-    if np.mean(np.abs(tones-fill[0]) < 90) < .7:
+    # On confirmed screentone paper the phone-size background is the
+    # average of the dots. Individual bright dots can hide a dark field.
+    dark_screen = screened and fill[0] == 0 and tones.mean() <= 105
+    if not dark_screen and np.mean(np.abs(tones-fill[0]) < 90) < .7:
         return layer, proof
     pixels = rgba.copy()
     pixels[:,:,:3] = 255 - pixels[:,:,:3]
