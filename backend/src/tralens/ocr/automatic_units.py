@@ -526,17 +526,19 @@ def join_horizontal_continuations(groups, pixels, detections, regions, by_id, ex
                         and not any('」' in row.text or '』' in row.text for row in upper.group))
         presented = re.search(r'([一-鿿々])があれば[!！]$',last.text)
         modifier = len(upper.group)>=2 and re.search(r'[一-鿿々]{2,}な$',last.text)
-        if upper.direction != 'horizontal' or last.confidence < .90 or not (obligation or object_phrase or short_topic or presented or modifier or quoted_clause or last.box_id in clause_parents):
+        comma = len(upper.group) >= 2 and re.search('[一-鿿]，$',last.text.rstrip())
+        if upper.direction != 'horizontal' or last.confidence < .90 or not (obligation or object_phrase or short_topic or presented or modifier or quoted_clause or comma or last.box_id in clause_parents):
             continue
         x,y,r,b = last.bbox
-        topic_owner = regions.get(by_id[last.box_id][2], (None,))[0] if short_topic else None
+        topic_owner = regions.get(by_id[last.box_id][2], (None,))[0] if short_topic or comma else None
         for lower in groups:
             first = lower.group[0]
             emphatic = first.box_id in clause_parents.get(last.box_id, ())
             # A short topic above a wider multi-line predicate is often split by
             # the detector. Require every row to share a measured balloon interior.
             same_topic = (topic_owner and len(lower.group) >= 2 and
-                          all(regions.get(by_id[box.box_id][2],(None,))[0] == topic_owner for box in lower.group))
+                          all(regions.get(by_id[box.box_id][2],(None,))[0] == topic_owner
+                              for box in upper.group+lower.group))
             # An attributive adjective cannot end the sentence before its noun.
             # Require left-aligned body type of equal size across both blocks.
             bound_noun = (modifier and len(lower.group)>=2 and re.match(r'[ァ-ヺー一-鿿々]{2,}',first.text)
@@ -1298,6 +1300,14 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
                 continue
             ci, pi = by_id[child.source_id][2], by_id[parent.source_id][2]
             child_glyphs, parent_glyphs = glyphs[child.source_id], glyphs[parent.source_id]
+            # A large kana effect can span a smaller mixed-script label.
+            # The label is not a phonetic gloss on an already phonetic word.
+            if (policy == POLICY and source_language == 'ja' and parent.reason == 'frontier_discovery'
+                    and re.fullmatch('[ぁ-ゖァ-ヺー]{2,8}', parent.text)
+                    and child.confidence >= .90 and len(child.text) >= 3
+                    and re.search('[ぁ-ゖァ-ヺ]', child.text) and re.search('[A-Za-z一-鿿]', child.text)
+                    and GroupingMixin._manga_direction(parent_box) == 'horizontal'):
+                continue
             # A full-width mixed-script sentence above a larger line is body
             # lettering. Compare ink extents, which exclude slanted OCR padding.
             if (policy==POLICY and source_language=='ja' and child_glyphs.flow==parent_glyphs.flow=='horizontal'
@@ -1501,7 +1511,7 @@ def propose_automatic_units(detections, image, *, max_detections=512, complement
             return False
         return True
     groups = group_manga_boxes([box for _, box in mains], regions=main_regions, region_status=region_status,
-                              merge_guard=merge_guard, original_pixels=bgr)
+                              merge_guard=merge_guard, original_pixels=bgr, reverse_ids=dark_runs)
     ownership_repairs = ()
     if complementary_ownership:
         member_groups = []

@@ -41,7 +41,7 @@ def separate_vertical_headings(groups):
     return result
 
 
-def aligned_dialogue_rows(boxes, pixels):
+def aligned_dialogue_rows(boxes, pixels, *, reverse=False):
     """Centered print or a right-aligned quotation on uninterrupted paper."""
     if pixels is None or not 2 <= len(boxes) <= 6:
         return False
@@ -63,15 +63,16 @@ def aligned_dialogue_rows(boxes, pixels):
                 text.startswith(left) and text.endswith(right) and text.count(left)==text.count(right)==1
                 for left,right in (('「','」'),('『','』')))):
             return False
+    min_width = 2 * scale if reverse and len(rows) >= 3 else 2.5 * scale
     for x,y,r,b in rows:
-        if r-x < 2.5*scale or not (0 <= x < r <= pixels.shape[1] and 0 <= y < b <= pixels.shape[0]):
+        if r-x < min_width or not (0 <= x < r <= pixels.shape[1] and 0 <= y < b <= pixels.shape[0]):
             return False
     for upper, lower in zip(rows, rows[1:]):
         gap = lower[1]-upper[3]
         if not 2 <= gap <= .55*scale:
             return False
         seam = pixels[upper[3]+1:lower[1], max(upper[0],lower[0]):min(upper[2],lower[2])]
-        if not seam.size or np.mean(seam.min(axis=2) >= 244) < .98:
+        if not seam.size or np.mean(seam.max(axis=2) <= 12 if reverse else seam.min(axis=2) >= 244) < .98:
             return False
     return True
 
@@ -97,7 +98,7 @@ class GroupingMixin:
         return normalized_dist
 
     def _group_boxes_manga(self, text_boxes: list[Text_Box], *, regions=None, region_status=None,
-                          merge_guard=None, original_pixels=None):
+                          merge_guard=None, original_pixels=None, reverse_ids=()):
         if not text_boxes: return []
 
         if regions is None:
@@ -111,7 +112,9 @@ class GroupingMixin:
                 for b in range(a + 1, len(clusters)):
                     second = clusters[b]
                     pairs = [(i, j) for i in first for j in second]
-                    aligned = aligned_dialogue_rows([text_boxes[i] for i in first+second], original_pixels)
+                    boxes = [text_boxes[i] for i in first+second]
+                    aligned = aligned_dialogue_rows(boxes, original_pixels,
+                        reverse=all(box.box_id in reverse_ids for box in boxes))
                     if not aligned and not all(self._manga_compatible(text_boxes[i], text_boxes[j],
                                                      relaxed=True) for i, j in pairs):
                         continue
@@ -311,7 +314,8 @@ def analyze_manga_regions(text_boxes, image, *, include_uncertain=True):
     return GroupingMixin()._manga_regions(text_boxes, image=image, include_uncertain=include_uncertain)
 
 
-def group_manga_boxes(text_boxes, *, regions=None, region_status="image_unavailable", merge_guard=None, original_pixels=None):
+def group_manga_boxes(text_boxes, *, regions=None, region_status="image_unavailable", merge_guard=None, original_pixels=None, reverse_ids=()):
     """Reuse complete-link grouping/order with explicit evidence and no file/engine I/O."""
     return GroupingMixin()._group_boxes_manga(text_boxes, regions={} if regions is None else regions,
-                                             region_status=region_status, merge_guard=merge_guard, original_pixels=original_pixels)
+                                             region_status=region_status, merge_guard=merge_guard,
+                                             original_pixels=original_pixels, reverse_ids=reverse_ids)

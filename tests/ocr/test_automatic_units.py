@@ -24,6 +24,24 @@ def box(source_id, bounds, text="字", score=.3):
 
 
 class AutomaticUnitTests(unittest.TestCase):
+    def test_mixed_script_caption_is_not_ruby_on_a_discovered_kana_effect(self):
+        page = Image.new('RGB', (760, 250), 'white')
+        draw = ImageDraw.Draw(page)
+        for x in range(490, 665, 40):
+            draw.rectangle((x, 36, x+22, 89), fill='black')
+        for x in range(65, 445, 140):
+            draw.rectangle((x, 52, x+78, 160), fill='black')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'source.png'
+            page.save(path)
+            for text, expected in [('そのCD', 2), ('そのへ', 1)]:
+                label = Text_Box(0, .95, box(0, (480, 25, 670, 103))['polygon'], text)
+                effect = Text_Box(1, 0., box(1, (30, 30, 678, 181))['polygon'], 'ゴゴン')
+                effect.reason = 'frontier_discovery'
+                batch = a.propose_page_from_boxes([label, effect], path, complementary_ownership=True,
+                                                  regroup_companions=True, source_language='ja')
+                self.assertEqual(len(batch.proposals), expected)
+
     def test_compound_glyphs_stay_in_one_row_and_repeated_beats_stay_separate(self):
         from tralens.ocr.types import Text_Group
         from tralens.ocr.automatic_units import join_split_ideographs
