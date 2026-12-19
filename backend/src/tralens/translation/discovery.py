@@ -65,6 +65,10 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
                            'complete note across rows, ignoring pointers. Never infer text from symbols. '
                            'If a crop shows only part of a larger sound or phrase, omit it from reread '
                            'and use regions for the complete missed lettering on the page.')
+            if any(row.get('outline') for row in unread):
+                prompt += (' A crop of outlined display lettering may include one character outlined in cyan '
+                           'on the page. Read the entire continuous sound in that crop, including small kana. '
+                           'Omit it if the shapes are unrelated or not legible as one sound.')
         result = frontier.infer(root, model, prompt, images, schema, timeout)
     regions = result['regions']
     if not unread or not isinstance(regions,list):
@@ -198,6 +202,12 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
                     other,bounds = shared
                     shared_labels[identity] = (other,bounds)
                 crops.append(dict(id=identity,box=bounds,magnify=True))
+    if language == 'Japanese' and not repeated:
+        for box in original:
+            bounds = box.ocr_metadata.get('outlined_candidate')
+            if bounds and type(box.box_id) is int and box.box_id not in unread:
+                shared_labels[box.box_id] = (box,bounds)
+                crops.append(dict(id=box.box_id,box=bounds,magnify=True,outline=True))
     if mask_for_reading and not repeated and len(crops) < 12:
         import cv2
         try:
@@ -246,8 +256,12 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
             report['skipped'].append([i,'invalid_extent'])
             continue
         shared = shared_labels.get(row.get('empty_id'))
+        outline = shared and row['empty_id'] not in unread
         if shared:
             other,bounds = shared
+            if outline and not re.fullmatch('[ぁ-ゖァ-ヺー]{2,8}',source):
+                report['skipped'].append([i,'unconfirmed_outlined_run'])
+                continue
             expected = [round((v+(j>=2))*1000/size[j%2]) for j,v in enumerate(bounds)]
             if coords!=expected or other.box_id in recovered or row['empty_id'] in recovered:
                 report['skipped'].append([i,'unbound_shared_label'])
@@ -257,13 +271,20 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
         if free < .75 and not shared:
             # Two angled beats can have intersecting box corners while their
             # centers and most of both glyphs remain separate.
-            adjacent = source in trail and free >= .60 and not covered.getpixel(((x+r)//2,(y+b)//2))
+            adjacent = free >= .60 and not covered.getpixel(((x+r)//2,(y+b)//2))
             if adjacent:
                 for other in (*original,*added):
                     left,top,right,bottom = other.bbox
                     if (other.box_id in unread or right<x or left>=r or bottom<y or top>=b):
                         continue
-                    if (other.reason!='frontier_discovery' or other.selected_text!=source
+                    # A wide sound can span foreground art and clip the
+                    # edge of a different, smaller line on the same page.
+                    ow, oh = right+1-left, bottom+1-top
+                    beside_effect = (other in added and ow >= 3*oh and ow*oh >= 4*(r-x)*(b-y)
+                                     and r-x >= 2*(b-y) and len(source) >= 2
+                                     and source not in other.selected_text and other.selected_text not in source)
+                    repeat = source in trail and other.selected_text == source
+                    if (other.reason!='frontier_discovery' or not (repeat or beside_effect)
                             or (x<=(left+right)/2<r and y<=(top+bottom)/2<b)):
                         adjacent = False
                         break
@@ -300,7 +321,11 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
         box.reason = 'frontier_discovery'
         box.selected_engine = OCREngine.FRONTIER
         box.ocr_metadata = {'candidates':{'frontier':source},'frontier_discovery':{'model':model,'proposal':row}}
-        if matches:
+        if outline:
+            box.ocr_metadata['outlined_run'] = dict(text=other.text, polygon=other.poly.tolist(),
+                                                     confidence=float(other.confidence))
+            report.setdefault('recovered_ids',[]).append(other.box_id)
+        elif matches:
             prior = unread[matches[0]]
             box.ocr_metadata['empty_detection'] = {'source_id':prior.box_id,'text':prior.paddle_text,
                 'polygon':prior.paddle_poly.tolist(),'reason':prior.reason,'confidence':float(prior.paddle_confidence)}

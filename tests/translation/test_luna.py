@@ -306,6 +306,41 @@ class LunaTests(unittest.TestCase):
         self.assertEqual(len(report['added_ids']),4)
         self.assertEqual(report['skipped'],[[4,'already_covered'],[5,'already_covered']])
 
+    def test_a_wide_effect_can_overlap_the_edge_of_a_distinct_phrase(self):
+        from types import SimpleNamespace
+        from tralens.translation import discovery
+        for text, expected in [('まさか', 2), ('どーん', 1), ('どー', 1), ('あ', 1)]:
+            engine = SimpleNamespace(raw_detections=[[]])
+            proposals = [dict(source='どーん', box=[50,50,730,220]),
+                         dict(source=text, box=[510,200,705,260])]
+            with patch.object(discovery,'propose',return_value=proposals), patch('tralens.ocr.automatic_units.propose_page_from_boxes'):
+                report = discovery.extend(engine,self.f.image,(1000,1000),luna.MODEL,30)
+            self.assertEqual(len(report['added_ids']),expected)
+
+    def test_only_a_whole_kana_reread_can_replace_an_incomplete_outline(self):
+        from types import SimpleNamespace
+        from tralens.ocr.types import Text_Box
+        from tralens.translation import discovery
+        for answer in ('H', 'ド', 'ドンッ'):
+            mark = Text_Box(8,.61,[[12,12],[52,12],[52,51],[12,51]],'H')
+            mark.ocr_metadata['outlined_candidate'] = [10,10,111,50]
+            engine = SimpleNamespace(raw_detections=[[mark]])
+            with patch.object(discovery.frontier,'infer',return_value={
+                    'regions':[], 'reread':[dict(id=8,source=answer)]}) as infer, \
+                    patch('tralens.ocr.automatic_units.propose_page_from_boxes'):
+                from PIL import Image
+                with Image.open(self.f.image) as img:
+                    report = discovery.extend(engine,self.f.image,img.size,luna.MODEL,30)
+            infer.assert_called_once()
+            result, = engine.raw_detections[0]
+            if answer == 'ドンッ':
+                self.assertEqual(result.text,answer)
+                self.assertEqual(report['recovered_ids'],[8])
+                self.assertEqual(result.ocr_metadata['outlined_run']['polygon'],mark.poly.tolist())
+                self.assertEqual(result.bbox[2],111)
+            else:
+                self.assertIs(result,mark)
+
     def test_second_scan_for_repeated_ink_reserves_the_translation_call(self):
         def scan(*args, **kwargs):
             if kwargs.get('repeated'):

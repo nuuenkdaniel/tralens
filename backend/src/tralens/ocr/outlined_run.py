@@ -16,6 +16,7 @@ def measure(img, own, blocked):
         return
     seeds = {}
     parts = {}
+    compound = set()
     # A complete ring of ink around a white stroke, disconnected from artwork.
     for i, (_, _, child, parent) in enumerate(tree[0]):
         if child == -1 or parent != -1:
@@ -41,6 +42,8 @@ def measure(img, own, blocked):
         if (gray[roi] > 220).mean() < 0.35:
             continue
         parts[i] = (l, t, a, b)
+        if sum(cv2.contourArea(hole) > .04*area for hole in holes) >= 2:
+            compound.add(i)
         if own[roi].mean() > 0.7:
             seeds[i] = parts[i]
     if not seeds or len(parts) == len(seeds) or len(seeds) > 4:
@@ -57,7 +60,9 @@ def measure(img, own, blocked):
                 for u, v, c, d in seeds.values()
             ):
                 seeds[k] = parts[k]
-    if not 3 <= len(seeds) <= 8:
+    # Several outlined strokes can touch at their edges. Two contours
+    # suffice only if both enclose multiple substantial white interiors.
+    if not (3 <= len(seeds) <= 8 or len(seeds) == 2 and seeds.keys() <= compound):
         return
     points = [contours[k] for k in seeds]
     l, t, a, b = cv2.boundingRect(np.concatenate(points))
@@ -104,6 +109,12 @@ def recover(image, boxes, recognize):
         if blocked[region].any():
             continue
         crop = tile[region]
+        xx, yy = left + l - 3, top + t - 3
+        right, bottom = xx + a + 5, yy + b + 5
+        if re.fullmatch('[A-Za-z0-9]', box.text):
+            # Keep the detected character intact unless a reader can
+            # corroborate the complete run, including its trailing strokes.
+            box.ocr_metadata['outlined_candidate'] = [xx, yy, right, bottom]
         try:
             results = list(recognize([crop] + [cv2.resize(crop, None, fx=1.0, fy=z) for z in (0.80, 0.60)]))
             votes = [(r["rec_text"].strip(), float(r["rec_score"])) for r in results]
@@ -116,8 +127,6 @@ def recover(image, boxes, recognize):
         score = max(q for s, q in votes if s == word and 0.70 <= q <= 1)
         if repeats < 2 or score < 0.8 or len(word) <= len(box.text):
             continue
-        xx, yy = left + l - 3, top + t - 3
-        right, bottom = xx + a + 5, yy + b + 5
         replacement = Text_Box(
             box.box_id, score, [(xx, yy), (right, yy), (right, bottom), (xx, bottom)], word
         )

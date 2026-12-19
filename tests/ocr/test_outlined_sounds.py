@@ -297,6 +297,24 @@ class OutlinedSoundTests(unittest.TestCase):
         self.assertFalse(mask[:,79].any())
         self.assertTrue(mask[76, [56,102,148]].all())
 
+    def test_two_touching_groups_require_multiple_enclosed_strokes(self):
+        from tralens.ocr import outlined_run
+        pixels = np.full((130, 220, 3), 255, np.uint8)
+        for x in (60,124):
+            cv2.circle(pixels, (x,65), 28, (0,)*3, 4)
+        first = Text_Box(5,.8,[(27,32),(93,32),(93,98),(27,98)],'H')
+        outlined_run.recover(pixels,[first],lambda _: self.fail('two simple rings'))
+        for x in (60,124):
+            cv2.line(pixels, (x,37), (x,93), (0,)*3, 4)
+        boxes = [first]
+        outlined_run.recover(pixels,boxes,lambda _: [dict(rec_text='H',rec_score=.9)]*3)
+        self.assertIs(boxes[0],first)
+        bounds = first.ocr_metadata['outlined_candidate']
+        self.assertLess(bounds[0],35)
+        self.assertGreater(bounds[2],150)
+        self.assertEqual(first.text,'H')
+        self.assertEqual(first.bbox[2],93)
+
     def test_nameplate_reads_both_names_and_their_separate_pronunciations(self):
         from PIL import Image
         from tralens.ocr.display_readings import nameplates
