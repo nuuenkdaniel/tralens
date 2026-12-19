@@ -63,6 +63,23 @@ class Geometry:
                 neighbors.update(self.grid.get((tx,ty),()))
         return neighbors
 
+    def contained_duplicates(self, members, duplicates):
+        """Release a small overlapping fragment only for the line that already reads it."""
+        result = set()
+        for identity in members:
+            owner = (type(identity).__name__,identity)
+            l,t,r,b = self.boxes[owner]
+            for key in self.nearby(l,t,r,b):
+                word = duplicates.get(key[1])
+                if not word or word not in (self.raw[owner].get('selected_text') or ''):
+                    continue
+                x,y,u,v = self.boxes[key]
+                area = (u-x)*(v-y)
+                overlap = max(0,min(r,u)-max(l,x))*max(0,min(b,v)-max(t,y))
+                if 0 < area < .25*(r-l)*(b-t) and overlap >= .5*area:
+                    result.add(key)
+        return result
+
     def inset_balloon(self, own, bounds, members):
         """Protect a smaller speech balloon drawn over lines of printed text."""
         x,y,r,b=bounds
@@ -146,6 +163,11 @@ class Geometry:
                 keep = np.zeros(protected.shape,np.uint8)
                 cv2.fillPoly(keep,[points.astype(np.int32)],1)
                 protected |= keep.astype(bool)
+            if self.rules is not None and len(keys) == 1:
+                # A long sound can run behind a smaller speech balloon.
+                l,t,right,base = boxes[0]
+                if right-l >= 3*(base-t) and right-l > 220:
+                    protected |= self.inset_balloon(np.asarray(own)!=0,(x,y,r,b),keys)
             if self.rules is not None and len(keys)>1:
                 # Small asides and emotion marks can overlap the corner of a
                 # longer line's OCR polygon. Keep complete ink components of
@@ -939,7 +961,7 @@ def terminal_kana_mask(crop, bounds, detection):
     return mask
 
 
-def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=()):
+def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=(),duplicates=None):
     """Independent bounded pass; native successes are retained, then visibility runs.
 
     Every region gets one cheap attempt before any retry. Learned quota is separate
@@ -985,7 +1007,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # A vertical byline can be one glyph wide. Give the English name space
                 # to clear surrounding rules at the chosen reader font size.
                 margin = min(192, max(margin, 6 * style['readability_floor']))
+            redundant = geometry.contained_duplicates(ids, duplicates) if duplicates else ()
             bounds,own,protected=geometry.local(ids,reserved,source_priority=True,margin=margin,
+                cleaned_for_layout=redundant,
                 cleanup_polygon=extent['polygon'] if extent else None)
             x,y,r,b=bounds;crop=original[y:b,x:r].copy()
             placement_protected=protected|clearance[y:b,x:r]
@@ -1032,13 +1056,13 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                         # from an adjacent anger mark. Release only the verified ink.
                         yy, xx = np.nonzero(tip)
                         center = float(x+xx.mean()), float(y+yy.mean())
-                        duplicates = {key for key, other in geometry.raw.items() if key[1] not in ids
+                        terminal_fragments = {key for key, other in geometry.raw.items() if key[1] not in ids
                                       and other.get('confidence',1) < .55
                                       and re.fullmatch(r'っ[0-9０-９?？]{1,2}', other.get('text',''))
                                       and cv2.pointPolygonTest(np.float32(other['polygon']), center, False) >= 0}
-                        if len(duplicates)==1:
+                        if len(terminal_fragments)==1:
                             _, _, other_guards = geometry.local(ids, reserved, source_priority=True, margin=80,
-                                cleanup_polygon=extent['polygon'] if extent else None, cleaned_for_layout=duplicates)
+                                cleanup_polygon=extent['polygon'] if extent else None, cleaned_for_layout=terminal_fragments)
                             protected = protected & ~(tip & ~other_guards)
                     if not (tip & protected).any():
                         predicted |= tip
@@ -1197,6 +1221,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             passage = first.get('ocr_metadata',{}).get('masked_passage',{})
             wrapped_aside = (2 <= len(ids) <= 4 and len(row['binding']['text'].split()) <= 9
                              and passage.get('direction') == 'vertical' and passage.get('ids') == list(ids))
+            mask_note = (len(ids) == 1 and first.get('ocr_metadata',{}).get('frontier_discovery',{})
+                         .get('proposal',{}).get('mask_crop') is True)
             # Presentation space is independent of the larger inference context.
             # A failed layout still reaches the final removal-only transaction.
             allowed=p.dilate(own,24)&~placement_protected
@@ -1668,7 +1694,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                               and re.fullmatch(r'[一-鿿々]{1,4}', geometry.raw[(type(ids[0]).__name__,ids[0])].get('text','')))
             jobs.append({'i':i,'spaced_label':spaced_label,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
                 'ladder':ladder,'layer':layer,'proof':proof,'best':None,'retry':False,
-                'wrapped_aside':wrapped_aside,'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
+                'wrapped_aside':wrapped_aside,'mask_note':mask_note,
+                'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
                 'outlined':outlined is not None,'continuations':continuations,'extended_strokes':extended_strokes,
                 'source_box':source_box,
                 'handwriting_core':handwriting[0] if handwriting is not None else None,
@@ -1696,7 +1723,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 inference = job['stroke_inference']
             elif job['probability'] is not None:
                 inference,context=source_support.inference_context(mask,job['probability'])
-            candidate,method = cheap(crop,mask,protected,job['wrapped_aside'])
+            candidate,method = cheap(crop,mask,protected,job['wrapped_aside'] or job['mask_note'])
             if name=='white_print_across_motion' and (backend is None or backend.config.get('backend')=='auto'):
                 # Reconstruct through the full glyph, then commit around the
                 # surviving speed line so its original white pixels stay sharp.

@@ -54,6 +54,20 @@ def retained_label(record):
                                       for reason in outcomes[0].get('reasons', ()))
 
 
+def duplicate_readings(records):
+    """Only an explicit abstention for a duplicate can explain a stray OCR box."""
+    result = {}
+    for record in records:
+        decision = record.get('luna_decision') or {}
+        ids = record.get('unit', {}).get('member_ids', ())
+        if (record['status'] == 'abstained' and not record.get('luna_review_error')
+                and decision.get('category') == 'duplicate' and len(ids) == 1):
+            word = decision.get('source')
+            if isinstance(word, str) and 1 <= len(word) <= 3 and not word.isascii():
+                result[ids[0]] = word
+    return result
+
+
 def check(condition, code, message, evidence=None):
     if not condition:
         raise AutomaticSkip(code, message, evidence)
@@ -1345,6 +1359,7 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                     backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
                     inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
                         if reconstruction_policy == 'auto' else (),
+                    duplicates=duplicate_readings(preview_doc['units']) if reconstruction_policy == 'auto' else {},
                     probability=text_mask.raw if text_mask is not None else None,extents=extents)
             except reconstruction.BindingError:
                 raise
