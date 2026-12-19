@@ -481,8 +481,8 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
         raise ValueError('reader presentations requires the explicit local crop reader')
     page_mask = None
     def mask_for_reading():
-        # The renderer will reuse this exact input-bound map. Only ambiguous
-        # local readings ask for it before translation.
+        # Discovery and ambiguous local readings can inspect the same
+        # input-bound map that the renderer will use for removal.
         nonlocal page_mask
         if page_mask is None:
             from PIL import Image
@@ -491,7 +491,8 @@ def run_pipeline(image, output, *, fonts, font_id=None, min_size=16, max_size=28
                 page_mask = TextMask(original.convert('RGB'), checked['text_mask_model'])
         return page_mask.raw
 
-    if text_mask_model is not None and preview_options.get('model') not in MODELS:
+    if text_mask_model is not None and (preview_options.get('model') not in MODELS
+            or removal_policy == 'aggressive' and reconstruction_policy == 'auto'):
         preview_options['mask_for_reading'] = mask_for_reading
 
     def detect_masked_lines(engine):
