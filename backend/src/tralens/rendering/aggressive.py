@@ -1592,6 +1592,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     rec.require(alternative['original_text']==row['binding']['text'] and alternative['size']>=style['min_size'],
                         'reconstruction retry dropped wording or reduced requested floor')
                     entry['placement_retry']='compact_source_centered_rectangle' if layer is not None else 'source_centered_local_rectangle'
+                    # patch_layout measures the glyphs on a temporary canvas.
+                    # Retain that measurement separately and bind to the actual tile.
+                    alternative['ink_bounds'] = trial.getchannel('A').getbbox()
                     layer=trial;proof=alternative;content=None
                 except rec.BindingError:raise
                 except ValueError as failure:

@@ -230,10 +230,11 @@ class Budget:
     def available(self):return self.calls<self.maximum_calls and self.seconds<self.maximum_seconds
 
 
-def wide_lama(backend, source, binding, bounds, crop, inference, commit, protected, budget):
+def wide_lama(backend, source, binding, bounds, crop, inference, commit, protected, budget, *, long_strip=False):
     """Repair a wide painted region in overlapping native-resolution windows."""
     h,w = commit.shape
-    if (source is None or backend is None or max(h,w)<=512 or max(h,w)>896
+    limit = 1724 if long_strip and min(h,w)<=512 else 896
+    if (source is None or backend is None or max(h,w)<=512 or max(h,w)>limit
             or not budget.available()):
         return None
     if backend.config.get('backend')=='auto':
@@ -246,6 +247,10 @@ def wide_lama(backend, source, binding, bounds, crop, inference, commit, protect
     def starts(length, axis):
         if length <= 512:
             return [0]
+        if length > 896:
+            # Up to four windows, each overlapping the next by at least 108 pixels.
+            count = 1 + (length-512+403)//404
+            return np.linspace(0, length-512, count, dtype=int).tolist()
         # A few pixels of extra context should not cost a second inference.
         # Keep the entire repair and a clear margin inside one native tile.
         offset = (length - 512) // 2
