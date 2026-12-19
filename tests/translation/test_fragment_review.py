@@ -42,6 +42,14 @@ class FragmentValidation(unittest.TestCase):
         self.assertEqual(self.accept(self.row, second=replace(self.second, regions=(4,))), [])
         self.assertEqual(self.accept(self.row, second=replace(self.second, bounds=(180, 50, 249, 75))), [])
 
+    def test_review_cannot_use_part_of_one_uncertain_block_for_both(self):
+        sound = replace(self.first, text="ゴゴン")
+        caption = replace(self.second, text="気をつけて危険", uncertain=True)
+        self.assertEqual(self.accept(dict(self.row, source="気をつけて！"),
+                                     first=sound, second=caption), [])
+        self.assertTrue(self.accept(dict(self.row, source="気をつけて危険ゴゴン"),
+                                    first=sound, second=caption))
+
     def test_repeated_beats_and_whole_labels_stay_independent(self):
         for sound in ("ドン", "톡", "啪"):
             first = replace(self.first, text=sound)

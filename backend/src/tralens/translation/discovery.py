@@ -53,11 +53,22 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
                 'required':list(props),'additionalProperties':False}}
             schema['required'].append('reread')
             scripts = 'Hangul or Hanja' if language == 'Korean' else language
-            prompt += (f' The last image magnifies exact detector boxes that had no OCR reading. '
+            gaps = {row['id'] for row in unread if row.get('gap')}
+            targets = 'possible lettering without an OCR reading' if gaps else 'exact detector boxes that had no OCR reading'
+            prompt += (f' The last image magnifies {targets}. '
                        f'For reread, return the ID and exact visible {scripts} characters only when '
                        'the crop clearly contains lettering. Ignore the margin around each crop. '
                        'Omit drawings, motion lines, illegible marks, and text belonging to another box. '
                        'Keep these targets out of the regions list.')
+            if gaps:
+                prompt += (' A close-up may show a small handwritten note, or just artwork. Read a '
+                           'complete note across rows, ignoring pointers. Never infer text from symbols. '
+                           'If a crop shows only part of a larger sound or phrase, omit it from reread '
+                           'and use regions for the complete missed lettering on the page.')
+            if any(row.get('outline') for row in unread):
+                prompt += (' A crop of outlined display lettering may include one character outlined in cyan '
+                           'on the page. Read the entire continuous sound in that crop, including small kana. '
+                           'Omit it if the shapes are unrelated or not legible as one sound.')
         result = frontier.infer(root, model, prompt, images, schema, timeout)
     regions = result['regions']
     if not unread or not isinstance(regions,list):
@@ -74,7 +85,10 @@ def propose(image, polygons, model, timeout, *, repeated=(), language="Japanese"
         if identity in ids and counts[identity]==1 and isinstance(row.get('source'),str):
             x,y,r,b = ids[identity]
             coords = [round(v*1000/marked.size[i%2]) for i,v in enumerate((x,y,r+1,b+1))]
-            verified.append(dict(box=coords,source=row['source'],empty_id=identity))
+            if identity in gaps:
+                verified.append(dict(box=coords, source=row['source'], mask_crop=True))
+            else:
+                verified.append(dict(box=coords,source=row['source'],empty_id=identity))
     return [*verified,*regions]
 
 
@@ -112,7 +126,56 @@ def _overlapping_label(blank, original):
     return other,bounds
 
 
-def extend(engine, image, size, model, timeout, *, repeated=(), language="Japanese"):
+def uncovered_notes(probability, boxes):
+    """Locate compact groups of strokes outside OCR. These are questions, not new detections."""
+    import cv2
+    import numpy as np
+
+    h, w = probability.shape
+    # Work at the mask network's resolution even for very large scans.
+    scale = min(1., 1024 / max(w, h))
+    if scale < 1:
+        probability = cv2.resize(probability, (max(1, round(w*scale)), max(1, round(h*scale))))
+    ink = np.uint8(probability >= 112)
+    nearby = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(nearby)
+    if count > 1024:
+        return []
+    result = []
+    for index, (x, y, width, height, _) in enumerate(stats[1:], 1):
+        if min(width, height) < 21 or max(width, height) > 146:
+            continue
+        area = np.s_[y:y+height, x:x+width]
+        strokes = np.uint8((labels[area] == index) & (ink[area] != 0))
+        l, t, a, b = cv2.boundingRect(strokes)
+        area_ink = strokes.sum()
+        if min(a,b) < 12 or not .2 <= a/b <= 5 or area_ink < .13*a*b:
+            continue
+        # A single dot, cursor or speed line is a poor reason to ask for a reading.
+        cores = np.uint8((probability[area] >= 215) & (strokes != 0))
+        if cores.sum() < .42 * area_ink:
+            continue
+        pieces = cv2.connectedComponentsWithStats(cores)[2][1:, cv2.CC_STAT_AREA]
+        if np.count_nonzero(pieces >= 12) < 3:
+            continue
+        left, top = int((x+l)/scale), int((y+t)/scale)
+        right, bottom = min(w-1, round((x+l+a)/scale)-1), min(h-1, round((y+t+b)/scale)-1)
+        # Do not consume a small label, even one nested inside a larger shape.
+        # A pointer beside a handwritten note can have its own punctuation box.
+        for box in boxes:
+            x1, y1, x2, y2 = box.bbox
+            overlap = max(0, min(x2,right)-max(x1,left)+1)*max(0, min(y2,bottom)-max(y1,top)+1)
+            if overlap and (any(c.isalnum() for c in box.selected_text)
+                            or overlap > .15*(right-left+1)*(bottom-top+1)):
+                break
+        else:
+            result.append((left, top, right, bottom))
+            if len(result) == 6:
+                break
+    return result
+
+
+def extend(engine, image, size, model, timeout, *, repeated=(), language="Japanese", mask_for_reading=None):
     """Rebuild one coherent batch so grouping sees the old and new lettering together."""
     import re
     import unicodedata
@@ -127,8 +190,8 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
     if repeated:
         options["repeated"] = repeated
     shared_labels = {}
+    crops = []
     if unread and not repeated:
-        crops = []
         for identity,box in unread.items():
             l,t,r,b = box.bbox
             if (type(identity) is int and 0<=l<r<size[0] and 0<=t<b<size[1]
@@ -139,8 +202,24 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
                     other,bounds = shared
                     shared_labels[identity] = (other,bounds)
                 crops.append(dict(id=identity,box=bounds,magnify=True))
-        if crops:
-            options['unread'] = crops[:12]
+    if language == 'Japanese' and not repeated:
+        for box in original:
+            bounds = box.ocr_metadata.get('outlined_candidate')
+            if bounds and type(box.box_id) is int and box.box_id not in unread:
+                shared_labels[box.box_id] = (box,bounds)
+                crops.append(dict(id=box.box_id,box=bounds,magnify=True,outline=True))
+    if mask_for_reading and not repeated and len(crops) < 12:
+        import cv2
+        try:
+            probability = mask_for_reading()
+            if getattr(probability, 'shape', None) == size[::-1]:
+                start = max((box.box_id for box in original if type(box.box_id) is int), default=-1) + 1
+                for offset, box in enumerate(uncovered_notes(probability, original)):
+                    crops.append(dict(id=start+offset, box=box, magnify=True, gap=True))
+        except (OSError, RuntimeError, ValueError, cv2.error):
+            pass  # A missing mask must not disable the normal page scan.
+    if crops:
+        options['unread'] = crops[:12]
     proposals = propose(image, polygons, model, timeout, **options)
     if not isinstance(proposals, list):
         raise ValueError('invalid frontier discovery response')
@@ -177,8 +256,12 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
             report['skipped'].append([i,'invalid_extent'])
             continue
         shared = shared_labels.get(row.get('empty_id'))
+        outline = shared and row['empty_id'] not in unread
         if shared:
             other,bounds = shared
+            if outline and not re.fullmatch('[ぁ-ゖァ-ヺー]{2,8}',source):
+                report['skipped'].append([i,'unconfirmed_outlined_run'])
+                continue
             expected = [round((v+(j>=2))*1000/size[j%2]) for j,v in enumerate(bounds)]
             if coords!=expected or other.box_id in recovered or row['empty_id'] in recovered:
                 report['skipped'].append([i,'unbound_shared_label'])
@@ -188,13 +271,20 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
         if free < .75 and not shared:
             # Two angled beats can have intersecting box corners while their
             # centers and most of both glyphs remain separate.
-            adjacent = source in trail and free >= .60 and not covered.getpixel(((x+r)//2,(y+b)//2))
+            adjacent = free >= .60 and not covered.getpixel(((x+r)//2,(y+b)//2))
             if adjacent:
                 for other in (*original,*added):
                     left,top,right,bottom = other.bbox
                     if (other.box_id in unread or right<x or left>=r or bottom<y or top>=b):
                         continue
-                    if (other.reason!='frontier_discovery' or other.selected_text!=source
+                    # A wide sound can span foreground art and clip the
+                    # edge of a different, smaller line on the same page.
+                    ow, oh = right+1-left, bottom+1-top
+                    beside_effect = (other in added and ow >= 3*oh and ow*oh >= 4*(r-x)*(b-y)
+                                     and r-x >= 2*(b-y) and len(source) >= 2
+                                     and source not in other.selected_text and other.selected_text not in source)
+                    repeat = source in trail and other.selected_text == source
+                    if (other.reason!='frontier_discovery' or not (repeat or beside_effect)
                             or (x<=(left+right)/2<r and y<=(top+bottom)/2<b)):
                         adjacent = False
                         break
@@ -231,7 +321,11 @@ def extend(engine, image, size, model, timeout, *, repeated=(), language="Japane
         box.reason = 'frontier_discovery'
         box.selected_engine = OCREngine.FRONTIER
         box.ocr_metadata = {'candidates':{'frontier':source},'frontier_discovery':{'model':model,'proposal':row}}
-        if matches:
+        if outline:
+            box.ocr_metadata['outlined_run'] = dict(text=other.text, polygon=other.poly.tolist(),
+                                                     confidence=float(other.confidence))
+            report.setdefault('recovered_ids',[]).append(other.box_id)
+        elif matches:
             prior = unread[matches[0]]
             box.ocr_metadata['empty_detection'] = {'source_id':prior.box_id,'text':prior.paddle_text,
                 'polygon':prior.paddle_poly.tolist(),'reason':prior.reason,'confidence':float(prior.paddle_confidence)}

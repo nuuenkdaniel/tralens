@@ -357,6 +357,36 @@ def painted_panel_limits(pixels, frame):
     return limits
 
 
+def interrupted_label(mask, blocked, position, size):
+    """Move a short label off artwork that interrupts a much wider sound."""
+    h, w = mask.shape
+    x, y = position
+    tw, th = size
+    if (min(tw, th) < 2 or w < 3*h or tw > w//2 or x < 0 or y < 0 or x+tw > w or y+th > h
+            or mask[y:y+th,x:x+tw].mean() > .35):
+        return
+    # Require substantial lettering on both sides of an actual gap. A
+    # detector's bounding box can span a whole foreground character.
+    columns = np.flatnonzero(mask.any(axis=0))
+    center = x + tw//2
+    i = np.searchsorted(columns, center)
+    if (i < tw//2 or len(columns)-i < tw//2 or columns[i]-columns[i-1] < max(tw//2, h//2)):
+        return
+
+    def counts(pixels):
+        s = cv2.integral(np.uint8(pixels))
+        return s[th:,tw:] - s[:-th,tw:] - s[th:,:-tw] + s[:-th,:-tw]
+
+    coverage = counts(mask)
+    free = counts(blocked) == 0
+    free[:, max(0, columns[i-1]-tw+2):columns[i]] = False
+    ys, xs = np.nonzero(free & (coverage >= .65 * tw * th))
+    if len(xs):
+        distance = (xs-x)**2 + (ys-y)**2
+        best = np.argmin(distance + (tw*th - coverage[ys,xs])*2)
+        return int(xs[best]), int(ys[best])
+
+
 def patch_layout(text, font_data, coverage, bounds, blocked, style, *, outline=0):
     """Fit the bound text into an obstacle-free rectangle near its source."""
     left,top,right,bottom = bounds
@@ -765,6 +795,13 @@ def finish(rgb, raw, rows, clean, text, erase, layout, font_data, coverage, styl
                 try:
                     layer,xy,proof=patch_layout(row['binding']['text'],font_data,coverage,
                         frame,blocked,{**style,'fill':[255-surface]*3})
+                    if len(ids) == 1 and not row.get('source_rotation') and sw >= 3*sh:
+                        left, top, right, bottom = frame
+                        shifted = interrupted_label(mask[sy:sy+sh,sx:sx+sw], blocked[top:bottom,left:right],
+                                                    (xy[0]-left, xy[1]-top), layer.size)
+                        if shifted:
+                            xy = left+shifted[0], top+shifted[1]
+                            entry['placement_frame'] = 'interrupted_source_ink'
                 except n.ResourceLimit:
                     raise
                 except ValueError:

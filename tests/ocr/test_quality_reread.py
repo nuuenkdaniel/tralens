@@ -21,6 +21,56 @@ from tralens.translation.runtime import Generation, GenerationError
 from tralens.rendering import natural as n, replacement_confidence as rc
 
 
+class VerticalRereadTests(unittest.TestCase):
+    def setUp(self):
+        import cv2
+        self.page = np.zeros((160,160,3), np.uint8)
+        cv2.ellipse(self.page,(80,80),(54,57),0,0,360,(255,)*3,-1)
+        for i in range(3):
+            for j in range(3):
+                x,y = 47+24*i,47+24*j
+                self.page[y:y+18,x:x+18] = 0
+        self.anchor = Text_Box(9,.96,[(91,41),(118,41),(118,118),(91,118)],'たまに')
+        self.weak = Text_Box(5,.25,[(40,40),(97,40),(97,119),(40,119)],'8')
+        self.reader = Mock(return_value=[dict(rec_text='たまに雨が降る',rec_score=.97),
+                                        dict(rec_text='雨が降る',rec_score=.96)])
+
+    def run_reader(self):
+        from tralens.ocr.vertical_reread import recover
+        recover(self.page, [self.weak,self.anchor], self.reader)
+
+    def test_vertical_reassembly_requires_both_readings_and_preserves_the_detector(self):
+        self.run_reader()
+        self.reader.assert_called_once()
+        full,tail = self.reader.call_args.args[0]
+        self.assertGreater(full.shape[1],tail.shape[1])
+        self.assertEqual(self.weak.ocr_metadata['short_column_anchor'],9)
+        self.assertEqual(self.weak.ocr_metadata['corroborated_short_reading'],'雨が降る')
+        self.assertEqual(self.anchor.ocr_metadata['corroborated_short_reading'],'たまに')
+        self.assertEqual((self.weak.paddle_text,self.weak.text),('8','8'))
+
+    def test_conflicting_readings_and_uncertain_substrings_remain_separate(self):
+        for word,score in [('雪が降る',.98),('雨が降る',.68),('87',.99)]:
+            self.reader.return_value[1] = dict(rec_text=word,rec_score=score)
+            self.run_reader()
+            self.assertNotIn('short_column_anchor', self.weak.ocr_metadata)
+        self.assertEqual(self.reader.call_count,3)
+
+    def test_no_rereading_a_confident_numeral_or_adjacent_balloons(self):
+        self.weak.confidence = .94
+        self.run_reader()
+        self.weak.confidence = .12
+        self.page[:,90:92] = 0
+        self.run_reader()
+        self.reader.assert_not_called()
+
+    def test_existing_reading_is_never_overwritten_or_paired_twice(self):
+        self.anchor.ocr_metadata['corroborated_short_reading'] = 'たまに'
+        self.run_reader()
+        self.reader.assert_not_called()
+        self.assertNotIn('short_column_anchor', self.weak.ocr_metadata)
+
+
 class QualityRereadTests(unittest.TestCase):
     def setUp(self):
         self.p = pipeline_fixtures.PipelineTests()

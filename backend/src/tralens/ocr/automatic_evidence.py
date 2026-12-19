@@ -39,6 +39,7 @@ class OriginalInkEvidence:
         inverse.endpoint_probe_scales=1
         _,labels,_,_=cv2.connectedComponentsWithStats((self.gray<80).astype(np.uint8),connectivity=8)
         supported={}
+        dense = {}
         for box in boxes:
             x,y,r,b=box.bbox
             mask=np.zeros((b-y,r-x),np.uint8)
@@ -49,9 +50,27 @@ class OriginalInkEvidence:
             label=int(np.argmax(votes[1:])+1)
             ratio=float(votes[label]/len(values))
             glyph=inverse.glyphs(box)
-            if (ratio>=.65 and glyph.component_count>=2 and glyph.scale>=3
+            if (ratio>=.55 and glyph.component_count>=2 and glyph.scale>=3
                     and glyph.flow==GroupingMixin._manga_direction(box)):
-                supported[box.box_id]=(label,ratio,glyph)
+                if ratio >= .65:
+                    supported[box.box_id]=(label,ratio,glyph)
+                elif glyph.flow == 'horizontal' and glyph.component_count >= 4:
+                    dense[box.box_id]=(label,ratio,glyph)
+        # A heavier line can use more of the dark surface than its neighbors.
+        # Require clear rows above and below on that exact connected surface.
+        for key,(label,ratio,glyph) in dense.items():
+            l,t,r,b = glyph.bounds
+            sides = set()
+            for owner,_,other in supported.values():
+                if owner != label or other.flow != 'horizontal' or not .8 <= other.scale/glyph.scale <= 1.25:
+                    continue
+                x,y,u,v = other.bounds
+                if abs(x+u-l-r) > glyph.scale or min(r,u)-max(l,x) < .8*min(r-l,u-x):
+                    continue
+                if 0 < max(t-v,y-b) < glyph.scale:
+                    sides.add(y < t)
+            if len(sides) == 2:
+                supported[key]=(label,ratio,glyph)
         return inverse,supported
 
     def single_glyph_position(self, child, parent, child_glyphs, parent_glyphs, context, other_boxes=()):

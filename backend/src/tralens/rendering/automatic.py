@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from io import BytesIO
 import html
 import json
+import os
 from pathlib import Path
 import re
 
@@ -52,6 +53,20 @@ def retained_label(record):
     outcomes = (record.get('result') or {}).get('outcomes') or []
     return len(outcomes) == 1 and any(reason in ('original_lettering', 'already_latin_lettering')
                                       for reason in outcomes[0].get('reasons', ()))
+
+
+def duplicate_readings(records):
+    """Only an explicit abstention for a duplicate can explain a stray OCR box."""
+    result = {}
+    for record in records:
+        decision = record.get('luna_decision') or {}
+        ids = record.get('unit', {}).get('member_ids', ())
+        if (record['status'] == 'abstained' and not record.get('luna_review_error')
+                and decision.get('category') == 'duplicate' and len(ids) == 1):
+            word = decision.get('source')
+            if isinstance(word, str) and 1 <= len(word) <= 3 and not word.isascii():
+                result[ids[0]] = word
+    return result
 
 
 def check(condition, code, message, evidence=None):
@@ -374,6 +389,7 @@ def implementation_hash():
         'localization_requests.py', 'visible_translations.py', 'aggressive.py', 'printed_contours.py',
         'outlined_sound_cleanup.py', 'display_strokes.py', 'table_cells.py', 'compact_lettering.py',
         'balloon_paragraph.py', 'balloon_expansion.py', 'balloon_relettering.py', 'repeated_strokes.py',
+        'visual_quality.py', 'visual_surfaces.py', 'quality_weights.py',
         '../ocr/table_rows.py', 'replacement.py', 'reconstruction.py', 'reconstruction_worker.py',
         '../translation/coverage.py', '../translation/context.py', '../translation/contracts.py',
         '../ocr/manga_dialogue.py', '../ocr/crop_readings.py', '../ocr/upright_latin.py',
@@ -1316,6 +1332,7 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
         report['pixel_audit'] = n.pixel_audit(rgb, clean, composite, erase_union, alpha_union, protected)
         report['alpha_integrity'] = {'validated_pixels': 0, 'actual_pixels': 0, 'disagreement_pixels': 0}
     recovery_artifacts = {}
+    visual_review = None
     if removal_policy == 'aggressive':
         if model_spec is not None and text_mask is None and text_mask_error is None:
             # Coverage-only pages may never enter the strict semantic route.
@@ -1333,9 +1350,15 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 repetitions = repeated_strokes.samples(rgb,raw,text_mask.raw,model_spec)
             except (ValueError,OSError,cv2.error) as error:
                 report['repeated_stroke_error'] = str(error)
-        with reconstruction.page_backend(reconstruction_spec) as backend:
+    # Keep the same lazy LaMa session (including OOM fallback state) available
+    # until review has seen the final fallback geometry. Loading it twice on
+    # large painted columns can cost more time than all their repairs.
+    with reconstruction.page_backend(reconstruction_spec) as backend:
+        if removal_policy == 'aggressive':
             display_artifacts, display_repairs = {}, []
             if reconstruction_policy == 'auto' and visibility_policy == 'always-show' and confidence_settings is None:
+                if enforce_min_size:
+                    visual_review = os.environ.get('TRALENS_VISUAL_QUALITY') or '1'
                 from . import display_strokes
                 clean, text, display_repairs = display_strokes.finish(rgb, clean, text, layout_union, erase_union,
                     raw, report['units'], source, backend, display_artifacts, faces.resolve, style)
@@ -1345,6 +1368,7 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                     backend=backend,font_resolver=faces.resolve,repetitions=repetitions,max_title_size=max_title_size,
                     inline_captions={k for k,v in proposals.items() if v.get('grouping_method') == 'inline_chinese_caption'}
                         if reconstruction_policy == 'auto' else (),
+                    duplicates=duplicate_readings(preview_doc['units']) if reconstruction_policy == 'auto' else {},
                     probability=text_mask.raw if text_mask is not None else None,extents=extents)
             except reconstruction.BindingError:
                 raise
@@ -1364,53 +1388,76 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
                 preview_units=preview_doc['units'], text_mask=text_mask if reconstruction_policy == 'auto' else None)
             joint_repairs.extend(display_repairs)
             recovery_artifacts.update(display_artifacts)
-        if joint_repairs:
-            report['outlined_sound_cleanup'] = joint_repairs
-            composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')
-        if reconstruction_policy == 'auto':
-            from . import balloon_relettering, table_cells
-            table_changed = table_cells.place(rgb,clean,text,erase_union,layout_union,report['units'],proposals,raw,faces.resolve,
-                                 minimum=style.get('readability_floor', 10), probability=text_mask.raw if text_mask is not None else None)
-            balloons = balloon_relettering.place(rgb, clean, text, erase_union, layout_union,
-                                                 report['units'], preview_doc['units'], raw, faces.resolve, style,
-                                                 artifacts=recovery_artifacts)
-            if balloons:
-                report['relettered_balloons'] = balloons
-            if table_changed or balloons:
+            if joint_repairs:
+                report['outlined_sound_cleanup'] = joint_repairs
                 composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')
-        alpha_union = np.asarray(text.getchannel('A')) != 0
-        protected = ~(erase_union | layout_union)
-        report['pixel_audit'] = n.pixel_audit(rgb,clean,composite,erase_union,alpha_union,protected)
-        report['alpha_integrity'] = {'validated_pixels':int(alpha_union.sum()),'actual_pixels':int(alpha_union.sum()),'disagreement_pixels':0}
-    display_tiles = {}
-    if visibility_policy == 'always-show':
-        native_composite, native_text = composite, text
-        try:
-            composite, text, patch_layer, fallback_text, display_mask, display_tiles, display_summary = visible_translations.display(
-                rgb, raw, units, report['units'], clean, native_text, native_composite, *faces.primary, style,
-                font_resolver=faces.resolve_display,
-                max_displays=max(0,min(visible_translations.MAX_ATTEMPTS,(MAX_ARTIFACTS-24-14*len(plans))//3)),native_erase=erase_union,
-                protect_artwork=removal_policy=='aggressive',
-                replace_all=removal_policy=='aggressive' and confidence_settings is None, cleanup_artifacts=recovery_artifacts,
-                probability=text_mask.raw if reconstruction_policy == 'auto' and text_mask is not None else None)
-            report['display_summary'] = display_summary
-            report['pixel_audit_scope'] = 'native clean/text before separately audited opaque display overlays'
-        except (ValueError, OSError, KeyError, TypeError) as error:
-            # Optional display failure cannot remove any successful native edit.
-            composite, text = native_composite, native_text
-            patch_layer, fallback_text = Image.new('RGBA',rgb.size), Image.new('RGBA',rgb.size)
-            display_mask = np.zeros((rgb.height,rgb.width),bool)
-            display_tiles = {}
-            for row in report['units']:
-                previous_display = row.get('display_status')
-                row['display_status'] = (visible_translations.composed_status(row) if row['status']=='automatic_composed' else
-                    'missing' if 'binding' not in row else 'unchanged' if row.get('reason_code')=='replacement_unchanged_text'
-                    else 'undisplayed')
-                if previous_display in ('patch','caption','aggressive') and 'display_fallback' in row:
-                    row['display_fallback'].update(status='unresolved',reason='display_pass_rolled_back')
-            report['display_summary'] = {**visible_translations.display_counts(report['units']),
-                'policy':visible_translations.POLICY,'error':str(error),'rolled_back':True,'displayed_translations':
-                sum(r['status']=='automatic_composed'for r in report['units'])}
+            if reconstruction_policy == 'auto':
+                from . import balloon_relettering, table_cells
+                table_changed = table_cells.place(rgb,clean,text,erase_union,layout_union,report['units'],proposals,raw,faces.resolve,
+                                     minimum=style.get('readability_floor', 10), probability=text_mask.raw if text_mask is not None else None)
+                balloons = balloon_relettering.place(rgb, clean, text, erase_union, layout_union,
+                                                     report['units'], preview_doc['units'], raw, faces.resolve, style,
+                                                     artifacts=recovery_artifacts)
+                if balloons:
+                    report['relettered_balloons'] = balloons
+                if table_changed or balloons:
+                    composite = Image.alpha_composite(clean.convert('RGBA'),text).convert('RGB')
+            alpha_union = np.asarray(text.getchannel('A')) != 0
+            protected = ~(erase_union | layout_union)
+            report['pixel_audit'] = n.pixel_audit(rgb,clean,composite,erase_union,alpha_union,protected)
+            report['alpha_integrity'] = {'validated_pixels':int(alpha_union.sum()),'actual_pixels':int(alpha_union.sum()),'disagreement_pixels':0}
+        display_tiles = {}
+        if visibility_policy == 'always-show':
+            native_composite, native_text = composite, text
+            try:
+                composite, text, patch_layer, fallback_text, display_mask, display_tiles, display_summary = visible_translations.display(
+                    rgb, raw, units, report['units'], clean, native_text, native_composite, *faces.primary, style,
+                    font_resolver=faces.resolve_display,
+                    max_displays=max(0,min(visible_translations.MAX_ATTEMPTS,(MAX_ARTIFACTS-24-14*len(plans))//3)),native_erase=erase_union,
+                    protect_artwork=removal_policy=='aggressive',
+                    replace_all=removal_policy=='aggressive' and confidence_settings is None, cleanup_artifacts=recovery_artifacts,
+                    probability=text_mask.raw if reconstruction_policy == 'auto' and text_mask is not None else None)
+                report['display_summary'] = display_summary
+                report['pixel_audit_scope'] = 'native clean/text before separately audited opaque display overlays'
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                # Optional display failure cannot remove any successful native edit.
+                composite, text = native_composite, native_text
+                patch_layer, fallback_text = Image.new('RGBA',rgb.size), Image.new('RGBA',rgb.size)
+                display_mask = np.zeros((rgb.height,rgb.width),bool)
+                display_tiles = {}
+                for row in report['units']:
+                    previous_display = row.get('display_status')
+                    row['display_status'] = (visible_translations.composed_status(row) if row['status']=='automatic_composed' else
+                        'missing' if 'binding' not in row else 'unchanged' if row.get('reason_code')=='replacement_unchanged_text'
+                        else 'undisplayed')
+                    if previous_display in ('patch','caption','aggressive') and 'display_fallback' in row:
+                        row['display_fallback'].update(status='unresolved',reason='display_pass_rolled_back')
+                report['display_summary'] = {**visible_translations.display_counts(report['units']),
+                    'policy':visible_translations.POLICY,'error':str(error),'rolled_back':True,'displayed_translations':
+                    sum(r['status']=='automatic_composed'for r in report['units'])}
+        if visual_review in ('1', 'cuda') and not report['display_summary'].get('rolled_back'):
+            # Wait until every fallback has claimed its space. A local improvement
+            # must never force the next translation into a different panel.
+            from . import visual_quality
+            review = visual_quality.finish(clean, native_text, erase_union, layout_union, display_mask,
+                                           report['units'], recovery_artifacts, faces.resolve,
+                                           text_mask.raw if text_mask is not None else None, raw=raw,
+                                           cuda=visual_review == 'cuda', expected_alpha=alpha_union)
+            visual_quality.review_columns(rgb, source, backend, report['units'], patch_layer,
+                                          display_tiles, erase_union, review, clean=clean, artifacts=recovery_artifacts)
+            report['visual_quality'] = review
+            if review['changed']:
+                actual_alpha = np.asarray(native_text.getchannel('A')) != 0
+                protected = ~(erase_union | layout_union)
+                native_composite = Image.alpha_composite(clean.convert('RGBA'), native_text).convert('RGB')
+                report['pixel_audit'] = n.pixel_audit(rgb, clean, native_composite, erase_union, alpha_union, protected)
+                n.verify_pixel_audit(report['pixel_audit'])
+                report['alpha_integrity'] = {'validated_pixels': int(alpha_union.sum()),
+                                             'actual_pixels': int(actual_alpha.sum()),
+                                             'disagreement_pixels': int(np.count_nonzero(alpha_union != actual_alpha))}
+                text = Image.alpha_composite(native_text, fallback_text)
+                background = Image.alpha_composite(clean.convert('RGBA'), patch_layer)
+                composite = Image.alpha_composite(background, text).convert('RGB')
     rendered = sum(row['status'] == 'automatic_composed' for row in report['units'])
     strict_rendered = sum(row['status'] == 'automatic_composed' and row['input_kind'] == 'strict_utterance' for row in report['units'])
     report['coverage'] = {'saved_units': len(report['units']), 'strict_eligible': eligible, 'attempted': attempts,

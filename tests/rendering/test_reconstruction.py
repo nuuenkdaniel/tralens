@@ -1,5 +1,6 @@
 """Portable contract, routing and failure tests. No weights/runtime/network needed."""
 from copy import deepcopy
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,6 @@ from . import test_automatic as fixtures
 
 class Contracts(unittest.TestCase):
     def test_sdxl_worker_cache_rechecks_replaced_same_size_weights(self):
-        import os
         from pathlib import Path
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as directory:
@@ -214,6 +214,26 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(rec.BindingError):
                 review(rec.Budget())
 
+    def test_wide_lama_shares_nearly_identical_tiles_only_with_clear_margins(self):
+        backend = rec.LocalReconstruction({'backend':'lama-onnx-512'})
+        binding = {'member_ids':[1], 'request_revision':'x', 'text':'Bang!'}
+        for h, w in ((80, 514), (526, 80), (530, 530)):
+            crop = np.full((h, w, 3), 180, np.uint8)
+            mask = np.zeros((h, w), bool)
+            mask[25:-25, 25:-25] = True
+            args = (backend, {'size':[w, h]}, binding, [0, 0, w, h], crop, mask, mask, np.zeros_like(mask))
+            def predict(req, original, *_masks, timeout):
+                self.assertEqual(original.shape[:2], (min(h, 512), min(w, 512)))
+                return {'request_revision':req['revision'], 'pixels':np.zeros_like(original)}
+            with patch.object(rec.LocalReconstruction, 'reconstruct', side_effect=predict) as worker:
+                result, revisions = rec.wide_lama(*args, rec.Budget(maximum_calls=1))
+                self.assertEqual(len(revisions), 1)
+                np.testing.assert_array_equal(result[~mask], crop[~mask])
+                self.assertFalse(result[mask].any())
+                mask[0, 0] = True
+                self.assertIsNone(rec.wide_lama(*args, rec.Budget(maximum_calls=1)))
+                worker.assert_called_once()
+
     def test_wide_lama_feathers_native_requests_and_never_commits_a_partial_result(self):
         crop = np.full((80, 720, 3), 180, np.uint8)
         protected = np.zeros(crop.shape[:2], bool)
@@ -321,6 +341,28 @@ class Integrated(unittest.TestCase):
                 self.assertGreaterEqual(row['layout']['size'],14)
         self.assertEqual(report['pixel_audit']['outside_cleanup_changed_pixels'],0)
         self.assertEqual(len(report['transcript']),2)
+
+    def test_reader_auto_reviews_on_cpu_by_default_and_respects_overrides(self):
+        from tralens.rendering import visual_quality
+
+        for setting, use_cuda in ((None, False), ('', False), ('1', False), ('0', None), ('cuda', True)):
+            with self.subTest(setting=setting), patch.dict(os.environ):
+                if setting is None:
+                    os.environ.pop('TRALENS_VISUAL_QUALITY', None)
+                else:
+                    os.environ['TRALENS_VISUAL_QUALITY'] = setting
+                with patch.object(visual_quality, 'Scorer', return_value=visual_quality.Scorer()) as scorer:
+                    report = self.run_case(f'review-{setting}', reconstruction_policy='auto',
+                                           visibility_policy='always-show', enforce_min_size=True)
+                if use_cuda is None:
+                    scorer.assert_not_called()
+                    self.assertNotIn('visual_quality', report)
+                else:
+                    scorer.assert_called_once_with(use_cuda)
+                    self.assertIn('visual_quality', report)
+        manual = self.run_case('manual', reconstruction_policy='classical',
+                               visibility_policy='always-show', enforce_min_size=True)
+        self.assertNotIn('visual_quality', manual)
 
     def test_auto_without_configured_models_matches_classical(self):
         classical = self.run_case('manual-classical')

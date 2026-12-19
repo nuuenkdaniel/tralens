@@ -7,6 +7,77 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
+def overflow(clean, blocked, bounds, current, text, font, size, choices):
+    """When nothing fits, move the overhang away from detailed artwork."""
+    l, t, r, b = bounds
+    ox, oy = max(l-4*size, 0), max(t-4*size, 0)
+    region = np.s_[oy:b+4*size, ox:r+4*size]
+    image = clean[region]
+    if blocked[region].size > 400_000 or not re.search('[A-Za-z]{2}', text):
+        return
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(image.min(2) >= 245), connectivity=4)
+    source = labels[t-oy:b-oy, l-ox:r-ox]
+    hits = np.bincount(source.ravel(), minlength=2)
+    hits[0] = 0
+    owner = hits.argmax()
+    x, y, w, h, area = map(int, stats[owner])
+    if (hits[owner] < .62*source.size or not .45*w*h < area < 5*source.size
+            or min(x, y, image.shape[1]-x-w, image.shape[0]-y-h) <= 0):
+        return
+
+    # Blur screen tones before measuring the underlying detail. A different
+    # white surface, such as a face, is not part of this balloon.
+    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), (5,5), 1.15)
+    edges = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((2*round(size*.12)+1,)*2, np.uint8))
+    cost = np.float32(labels != owner) * (.32 + np.float32(edges)/100 + .5*np.float32(gray >= 235))
+    loss = cost[np.asarray(current.getchannel('A'))[region] != 0].sum()
+    if loss < size**2:
+        return
+    detail = cv2.integral(cost)
+    occupied = cv2.integral(np.uint8(blocked[region]))
+    cx, cy = (l+r)/2-ox, (t+b)/2-oy
+    options = dict(font=font, align='center', stroke_width=max(1, round(size/10)), spacing=max(1, round(size*.06)))
+    probe = ImageDraw.Draw(Image.new('L', (1,1)))
+    best = None
+
+    def sums(table, width, height):
+        return table[height:,width:] - table[:-height,width:] - table[height:,:-width] + table[:-height,:-width]
+
+    for lines in choices:
+        shaped = '\n'.join(line.rstrip() for line in lines)
+        a, c, right, bottom = probe.multiline_textbbox((0,0), shaped, **options)
+        natural, th = int(np.ceil(right-a)), int(np.ceil(bottom-c))
+        if th > min(image.shape[0], max(h*1.55, h+size*1.4)):
+            continue
+        for scale in (1., .88, .8, .74, .68):
+            tw = round(natural*scale)
+            if tw > min(image.shape[1], max(w*1.75, w+size*1.8)):
+                continue
+            dx = np.arange(image.shape[1]-tw+1) + tw/2-cx
+            dy = np.arange(image.shape[0]-th+1) + th/2-cy
+            near = (abs(dx) <= max(.4*w,.5*size)) & (abs(dy[:,None]) <= max(.4*h,.5*size))
+            ys, xs = np.nonzero(near & (sums(occupied,tw,th)==0))
+            if not len(xs):
+                continue
+            # The whole new rectangle must cover substantially less detail
+            # than the actual strokes of the existing layout.
+            covered = sums(detail,tw,th)[ys,xs]
+            scores = covered + .85*(dx[xs]**2+dy[ys]**2) + 30*((1-scale)*size)**2
+            i = scores.argmin()
+            if covered[i] < .8*loss and (best is None or scores[i] < best[0]):
+                best = scores[i], lines, shaped, scale, (int(xs[i])+ox, int(ys[i])+oy), (natural,th), (-a,-c)
+    if best:
+        _, lines, shaped, scale, xy, dims, origin = best
+        tile = Image.new('RGBA', dims)
+        ImageDraw.Draw(tile).multiline_text(origin, shaped, fill='black', stroke_fill='white', **options)
+        if scale != 1:
+            tile = tile.resize((round(tile.width*scale), tile.height), Image.Resampling.LANCZOS)
+        layer = Image.new('RGBA', current.size)
+        layer.paste(tile, xy)
+        return layer, dict(original_text=text, draw_text=shaped, lines=lines, size=size, horizontal_scale=scale,
+                           ink_bounds=layer.getchannel('A').getbbox(), placement_policy='balloon_overflow')
+
+
 def _breaks(widths, caps, total, size):
     # Search every legal word boundary. Work backwards, keeping just the
     # lowest-cost continuation from each starting word for each row.

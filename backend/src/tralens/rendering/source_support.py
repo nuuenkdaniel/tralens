@@ -159,6 +159,55 @@ def complete_contacts(ink,own,protected,probability,support,physical,labels,stat
     return support,completed
 
 
+def screened_print(crop, own, protected):
+    """Trace white print on dark, grainy monochrome paper and copy its local texture."""
+    x, y, w, h = cv2.boundingRect(np.uint8(own))
+    if not 28 <= h <= 170 or w < 2*h or w > 512:
+        return
+    # A last-resort placement window can be much larger than the print.
+    roi = np.s_[max(0,y-24):y+h+24, max(0,x-24):x+w+24]
+    original, page_shape = crop, own.shape
+    crop, own, protected = crop[roi], own[roi], protected[roi]
+    gray = crop[:,:,0]
+    values = gray[own]
+    if not .09 < (values > 230).mean() < .37 or np.ptp(crop[own], axis=1).max() > 4:
+        return
+    white = gray >= 210
+    paper = own & ~p.dilate(white, 2) & ~protected
+    if paper.sum() < .18*own.sum() or gray[paper].mean() > 125:
+        return
+    noise = cv2.absdiff(gray, cv2.GaussianBlur(gray, (5,5), 1.))
+    if np.median(noise[paper]) < 7:
+        return
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(white))
+    if count > 8192:
+        return
+    hits = np.bincount(labels[own], minlength=count)
+    _, _, width, height, area = stats.T
+    chars = (width <= min(100,1.6*h)) & (height <= min(100,1.2*h)) & (area >= 14) & (hits >= .56*area)
+    chars[0] = False
+    large = chars & (area >= .025*min(h,78)**2) & (height >= .23*min(h,78))
+    strokes = chars[labels]
+    if large.sum() < 2 or strokes[own].mean() < max(.075, .55*white[own].mean()):
+        return
+    # Use the nearest clear sample to a small jittered coordinate. Without
+    # jitter every grain turns into a streak across the original letter.
+    mask = p.dilate(strokes, 2) & p.dilate(own, 8) & ~protected
+    if not mask.any():
+        return
+    _, donors = cv2.distanceTransformWithLabels(np.uint8(~paper), cv2.DIST_L2, 5,
+                                                labelType=cv2.DIST_LABEL_PIXEL)
+    yy, xx = np.nonzero(mask)
+    dy, dx = np.random.default_rng(0).integers(-8,9,(2,len(yy)))
+    iy = np.clip(yy+dy, 0, len(mask)-1)
+    ix = np.clip(xx+dx, 0, mask.shape[1]-1)
+    plate = original.copy()
+    plate[roi][mask] = crop[paper][donors[iy,ix]-1]
+    commit = np.zeros(page_shape, bool)
+    commit[roi] = mask
+    return plate, commit, 'screened_print'
+
+
 def pale_sign_strokes(crop, own, protected, probability):
     """Trace a row of pale painted glyphs on a consistently colored surface."""
     points=cv2.findNonZero(own.astype(np.uint8))
@@ -367,6 +416,12 @@ def derive(crop,own,protected,probability,*,source_text=''):
         completed+=not associated and in_line
         if weak_component and not associated and not in_line:
             weak_completed.append({'bounds':[x,y,x+w,y+h],'area':area,'weak_probability_pixels':weak_pixels})
+    # A vertical line can end with a separate exclamation mark to its
+    # left. Keep the same physical limit as the rest of the support.
+    if not light and narrow and np.mean(gray[own] <= 12) > .6:
+        extra = detached_exclamation(labels, stats, own, limit, probability)
+        if extra is not None:
+            support |= extra
     support=p.dilate(support,1)&limit
     support,contacts=complete_contacts(ink,own,protected,probability,support,physical,labels,stats)
     evidence={'policy':POLICY,'semantic_seed_pixels':int(seed.sum()),
@@ -415,6 +470,37 @@ def derive(crop,own,protected,probability,*,source_text=''):
             support |= terminal
             evidence.update(matched_terminal_marks=count, support_pixels=int(support.sum()))
     return support,evidence
+
+
+def detached_exclamation(labels, stats, own, limit, probability):
+    """Require a detector-supported shaft and a collinear dot on the same dark paper."""
+    x, y, w, h = cv2.boundingRect(np.uint8(own))
+    if h <= w:
+        return
+    parts = np.unique(labels[limit & ~own & (probability >= 200)])
+    if not 2 <= len(parts) <= 12:
+        return
+    strokes = []
+    for i in parts:
+        a, b, width, height, area = stats[i]
+        if not i or area < 6 or not y <= b < b+height <= y+h or a+width > x+.4*w:
+            continue
+        box = np.s_[b:b+height, a:a+width]
+        ink = labels[box] == i
+        if ((limit[box] & ~own[box])[ink].all() and (probability[box][ink] >= 175).mean() >= .85):
+            strokes.append(i)
+    if len(strokes) != 2:
+        return
+    shaft, dot = sorted(strokes, key=lambda i: stats[i,1])
+    a,b,sw,sh,_ = stats[shaft]
+    l,t,dw,dh,_ = stats[dot]
+    if not (sh >= 2.5*sw and .1*h <= sh <= .65*h and 0 < t-b-sh <= .35*sh
+            and .1*sh <= dh <= .4*sh and .45*dh <= dw <= 1.6*dh):
+        return
+    yy, xx = np.nonzero(labels[b:b+sh,a:a+sw] == shaft)
+    slope, intercept = np.polyfit(yy, xx, 1)
+    if abs(l+dw/2 - (a+intercept+slope*(t+dh/2-b))) <= max(2, dw/2):
+        return (labels == shaft) | (labels == dot)
 
 
 def printed_exclamations(crop, own, support, protected, count):

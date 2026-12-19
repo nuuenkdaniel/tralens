@@ -412,7 +412,9 @@ def run_preview(image, output, *, device, model_root, run_local_ocr=False, run_l
                 persist()
                 try:
                     discovery_options = {} if source_language == "ja" else {"language": style.source_language}
-                    state['frontier_discovery'] = discovery.extend(engine, image, size, model, timeout, **discovery_options)
+                    hints = {"mask_for_reading": mask_for_reading} if mask_for_reading and luna_mode == 'reviewed' else {}
+                    state['frontier_discovery'] = discovery.extend(engine, image, size, model, timeout,
+                                                                   **discovery_options, **hints)
                 except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                     state['frontier_discovery'] = dict(model=model, added_ids=[], error=str(error)[:512])
                 assert_source()

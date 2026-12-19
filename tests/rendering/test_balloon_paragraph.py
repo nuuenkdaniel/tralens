@@ -58,3 +58,49 @@ class BalloonParagraphTest(unittest.TestCase):
         self.blocked[45:136, 66:141] = True
         self.paper[:, 164:] = 255
         self.assertIsNone(self.fit("No more room for us."))
+
+    def test_short_and_wrapped_ink_fit_the_rim_at_full_height(self):
+        from tralens.rendering.compact_lettering import letters
+        for label in ('Manager!', 'Now get along...'):
+            page = np.zeros((228,314,3),np.uint8)
+            cv2.ellipse(page,(144,107),(44,40),0,0,360,(255,)*3,-1)
+            blocked = np.zeros(page.shape[:2],bool)
+            layer, proof = letters(page,(113,79,175,135),blocked,label,synthetic_font(),
+                                   {'min_size':22,'readability_floor':22})
+            self.assertEqual(proof['placement_policy'],'source_balloon_paper')
+            self.assertEqual(''.join(proof['lines']),label)
+            self.assertEqual(proof['size'],22)
+            self.assertGreaterEqual(proof['horizontal_scale'],.6)
+            self.assertTrue((page[np.asarray(layer.getchannel('A'))>0] == 255).all())
+
+    def test_when_overflow_is_necessary_keep_it_off_neighboring_art_and_text(self):
+        from tralens.rendering.compact_lettering import letters
+        page = np.zeros((228,314,3),np.uint8)
+        cv2.ellipse(page,(144,107),(40,32),0,0,360,(255,)*3,-1)
+        page[69:151,188:238:4] = 255
+        blocked = np.zeros(page.shape[:2],bool)
+        blocked[:45] = True
+        label = 'Now get along...'
+        layer, proof = letters(page,(116,84,172,130),blocked,label,synthetic_font(),
+                               {'min_size':22,'readability_floor':22})
+        self.assertEqual(proof['placement_policy'],'balloon_overflow')
+        self.assertEqual(''.join(proof['lines']),label)
+        self.assertEqual(proof['size'],22)
+        self.assertLessEqual(proof['ink_bounds'][2],188)
+        ink = np.asarray(layer.getchannel('A')) > 0
+        self.assertFalse((ink & blocked).any())
+        self.assertTrue((page[ink] < 245).any())
+
+    def test_black_balloon_keeps_white_ink_on_its_own_surface(self):
+        from tralens.rendering.compact_lettering import letters
+        page = np.full((228,314,3), (123,85,145), np.uint8)
+        cv2.ellipse(page, (144,107), (44,40), 0, 0, 360, (0,)*3, -1)
+        page[:,200:] = 0
+        blocked = np.zeros(page.shape[:2],bool)
+        layer, proof = letters(page,(113,79,175,135),blocked,'Manager!',synthetic_font(),
+                               {'min_size':22,'readability_floor':22})
+        ink = np.asarray(layer.getchannel('A')) > 0
+        self.assertTrue(ink.any())
+        self.assertTrue((page[ink] == 0).all())
+        self.assertTrue((np.asarray(layer)[ink,:3] == 255).all())
+        self.assertLess(proof['ink_bounds'][2],200)

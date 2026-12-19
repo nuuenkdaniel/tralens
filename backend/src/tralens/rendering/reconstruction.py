@@ -230,10 +230,11 @@ class Budget:
     def available(self):return self.calls<self.maximum_calls and self.seconds<self.maximum_seconds
 
 
-def wide_lama(backend, source, binding, bounds, crop, inference, commit, protected, budget):
+def wide_lama(backend, source, binding, bounds, crop, inference, commit, protected, budget, *, long_strip=False):
     """Repair a wide painted region in overlapping native-resolution windows."""
     h,w = commit.shape
-    if (source is None or backend is None or max(h,w)<=512 or max(h,w)>896
+    limit = 1724 if long_strip and min(h,w)<=512 else 896
+    if (source is None or backend is None or max(h,w)<=512 or max(h,w)>limit
             or not budget.available()):
         return None
     if backend.config.get('backend')=='auto':
@@ -243,8 +244,24 @@ def wide_lama(backend, source, binding, bounds, crop, inference, commit, protect
         backend = LocalReconstruction(config,backend.worker)
     if backend.config.get('backend')!='lama-onnx-512':
         return None
-    tiles = [(x,y,min(x+512,w),min(y+512,h)) for y in sorted({0,max(0,h-512)})
-             for x in sorted({0,max(0,w-512)}) if commit[y:y+512,x:x+512].any()]
+    def starts(length, axis):
+        if length <= 512:
+            return [0]
+        if length > 896:
+            # Up to four windows, each overlapping the next by at least 108 pixels.
+            count = 1 + (length-512+403)//404
+            return np.linspace(0, length-512, count, dtype=int).tolist()
+        # A few pixels of extra context should not cost a second inference.
+        # Keep the entire repair and a clear margin inside one native tile.
+        offset = (length - 512) // 2
+        if length <= 544:
+            occupied = commit.any(axis=axis)
+            if not occupied[:offset+12].any() and not occupied[offset+500:].any():
+                return [offset]
+        return [0, length-512]
+
+    tiles = [(x,y,min(x+512,w),min(y+512,h)) for y in starts(h, 1)
+             for x in starts(w, 0) if commit[y:y+512,x:x+512].any()]
     if not tiles or len(tiles)>budget.maximum_calls-budget.calls:
         return None
     accum = np.zeros(crop.shape,np.float32)

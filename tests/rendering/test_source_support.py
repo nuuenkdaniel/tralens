@@ -399,5 +399,44 @@ class SourceSupport(unittest.TestCase):
         self.assertTrue(mask[letters].all())
         self.assertFalse(mask[205:210].any())
 
+    def test_white_print_preserves_local_grain_and_avoids_artwork(self):
+        gray = np.random.default_rng(9).integers(12, 98, (610,760), dtype=np.uint8)
+        page = np.repeat(gray[:,:,None],3,axis=2)
+        own = np.zeros(gray.shape,bool)
+        own[60:115,60:282] = True
+        protected = np.zeros_like(own)
+        protected[60:115,229:282] = True
+        for x in (72,126,180,234):
+            page[66:107,x:x+15] = 255
+        plate, mask, _ = source_support.screened_print(page,own,protected)
+        self.assertTrue((plate[mask] < 100).all())
+        self.assertGreater(plate[mask].std(),15)
+        self.assertFalse((protected & mask).any())
+        np.testing.assert_array_equal(page[~mask],plate[~mask])
+        np.testing.assert_array_equal(source_support.screened_print(page,own,protected)[0],plate)
+        flat = page.copy()
+        flat[page<100] = 20
+        self.assertIsNone(source_support.screened_print(flat,own,protected))
+        page[:,:,1] = 100
+        self.assertIsNone(source_support.screened_print(page,own,protected))
+
+    def test_distant_white_exclamation_needs_both_supported_parts_and_clearance(self):
+        page = np.zeros((120,130,3), np.uint8)
+        own = np.zeros(page.shape[:2], bool)
+        own[15:104,45:81] = True
+        page[35:52,56:69] = 255
+        page[42:64,36:39] = 255
+        page[68:72,36:39] = 255
+        for hidden, ambiguous in ((False,False), (True,False), (False,True)):
+            protected = np.zeros_like(own)
+            protected[68:72,36:39] = hidden
+            score = page[:,:,0].copy()
+            if ambiguous:
+                score[68:72,36:39] = 5
+            mask, _ = source_support.derive(page, own, protected, score)
+            self.assertEqual(mask[48,37], not hidden and not ambiguous)
+            self.assertEqual(mask[69,37], not hidden and not ambiguous)
+            self.assertFalse((mask & protected).any())
+
 
 if __name__=='__main__':unittest.main()

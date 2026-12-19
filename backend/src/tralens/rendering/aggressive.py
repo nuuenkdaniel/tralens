@@ -63,6 +63,23 @@ class Geometry:
                 neighbors.update(self.grid.get((tx,ty),()))
         return neighbors
 
+    def contained_duplicates(self, members, duplicates):
+        """Release a small overlapping fragment only for the line that already reads it."""
+        result = set()
+        for identity in members:
+            owner = (type(identity).__name__,identity)
+            l,t,r,b = self.boxes[owner]
+            for key in self.nearby(l,t,r,b):
+                word = duplicates.get(key[1])
+                if not word or word not in (self.raw[owner].get('selected_text') or ''):
+                    continue
+                x,y,u,v = self.boxes[key]
+                area = (u-x)*(v-y)
+                overlap = max(0,min(r,u)-max(l,x))*max(0,min(b,v)-max(t,y))
+                if 0 < area < .25*(r-l)*(b-t) and overlap >= .5*area:
+                    result.add(key)
+        return result
+
     def inset_balloon(self, own, bounds, members):
         """Protect a smaller speech balloon drawn over lines of printed text."""
         x,y,r,b=bounds
@@ -146,6 +163,11 @@ class Geometry:
                 keep = np.zeros(protected.shape,np.uint8)
                 cv2.fillPoly(keep,[points.astype(np.int32)],1)
                 protected |= keep.astype(bool)
+            if self.rules is not None and len(keys) == 1:
+                # A long sound can run behind a smaller speech balloon.
+                l,t,right,base = boxes[0]
+                if right-l >= 3*(base-t) and right-l > 220:
+                    protected |= self.inset_balloon(np.asarray(own)!=0,(x,y,r,b),keys)
             if self.rules is not None and len(keys)>1:
                 # Small asides and emotion marks can overlap the corner of a
                 # longer line's OCR polygon. Keep complete ink components of
@@ -939,7 +961,7 @@ def terminal_kana_mask(crop, bounds, detection):
     return mask
 
 
-def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=()):
+def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style,*,backend=None,budget=None,probability=None,extents=None,font_resolver=None,repetitions=None,max_title_size=None,inline_captions=(),duplicates=None):
     """Independent bounded pass; native successes are retained, then visibility runs.
 
     Every region gets one cheap attempt before any retry. Learned quota is separate
@@ -985,7 +1007,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 # A vertical byline can be one glyph wide. Give the English name space
                 # to clear surrounding rules at the chosen reader font size.
                 margin = min(192, max(margin, 6 * style['readability_floor']))
+            redundant = geometry.contained_duplicates(ids, duplicates) if duplicates else ()
             bounds,own,protected=geometry.local(ids,reserved,source_priority=True,margin=margin,
+                cleaned_for_layout=redundant,
                 cleanup_polygon=extent['polygon'] if extent else None)
             x,y,r,b=bounds;crop=original[y:b,x:r].copy()
             placement_protected=protected|clearance[y:b,x:r]
@@ -1006,7 +1030,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             hollow_inference = None
             if len(ids) == 1 and probability is not None:
                 mark = geometry.raw[(type(ids[0]).__name__, ids[0])]
-                if mark.get('reason') == 'corroborated_outlined_run':
+                if mark.get('ocr_metadata',{}).get('outlined_run'):
                     from ..ocr import outlined_run
                     anchor = outlined_run.original_anchor(mark.get('ocr_metadata'), x, y, own.shape)
                     strokes = outlined_run.strokes(crop, own, protected, anchor)
@@ -1032,13 +1056,13 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                         # from an adjacent anger mark. Release only the verified ink.
                         yy, xx = np.nonzero(tip)
                         center = float(x+xx.mean()), float(y+yy.mean())
-                        duplicates = {key for key, other in geometry.raw.items() if key[1] not in ids
+                        terminal_fragments = {key for key, other in geometry.raw.items() if key[1] not in ids
                                       and other.get('confidence',1) < .55
                                       and re.fullmatch(r'っ[0-9０-９?？]{1,2}', other.get('text',''))
                                       and cv2.pointPolygonTest(np.float32(other['polygon']), center, False) >= 0}
-                        if len(duplicates)==1:
+                        if len(terminal_fragments)==1:
                             _, _, other_guards = geometry.local(ids, reserved, source_priority=True, margin=80,
-                                cleanup_polygon=extent['polygon'] if extent else None, cleaned_for_layout=duplicates)
+                                cleanup_polygon=extent['polygon'] if extent else None, cleaned_for_layout=terminal_fragments)
                             protected = protected & ~(tip & ~other_guards)
                     if not (tip & protected).any():
                         predicted |= tip
@@ -1197,6 +1221,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             passage = first.get('ocr_metadata',{}).get('masked_passage',{})
             wrapped_aside = (2 <= len(ids) <= 4 and len(row['binding']['text'].split()) <= 9
                              and passage.get('direction') == 'vertical' and passage.get('ids') == list(ids))
+            mask_note = (len(ids) == 1 and first.get('ocr_metadata',{}).get('frontier_discovery',{})
+                         .get('proposal',{}).get('mask_crop') is True)
             # Presentation space is independent of the larger inference context.
             # A failed layout still reaches the final removal-only transaction.
             allowed=p.dilate(own,24)&~placement_protected
@@ -1566,6 +1592,9 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     rec.require(alternative['original_text']==row['binding']['text'] and alternative['size']>=style['min_size'],
                         'reconstruction retry dropped wording or reduced requested floor')
                     entry['placement_retry']='compact_source_centered_rectangle' if layer is not None else 'source_centered_local_rectangle'
+                    # patch_layout measures the glyphs on a temporary canvas.
+                    # Retain that measurement separately and bind to the actual tile.
+                    alternative['ink_bounds'] = trial.getchannel('A').getbbox()
                     layer=trial;proof=alternative;content=None
                 except rec.BindingError:raise
                 except ValueError as failure:
@@ -1668,7 +1697,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                               and re.fullmatch(r'[一-鿿々]{1,4}', geometry.raw[(type(ids[0]).__name__,ids[0])].get('text','')))
             jobs.append({'i':i,'spaced_label':spaced_label,'bounds':bounds,'crop':crop,'own':own,'protected':protected,'predicted':predicted,
                 'ladder':ladder,'layer':layer,'proof':proof,'best':None,'retry':False,
-                'wrapped_aside':wrapped_aside,'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
+                'wrapped_aside':wrapped_aside,'mask_note':mask_note,
+                'stroke_inference':repeated[1] if repeated is not None else hollow_inference,
                 'outlined':outlined is not None,'continuations':continuations,'extended_strokes':extended_strokes,
                 'source_box':source_box,
                 'handwriting_core':handwriting[0] if handwriting is not None else None,
@@ -1696,7 +1726,13 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                 inference = job['stroke_inference']
             elif job['probability'] is not None:
                 inference,context=source_support.inference_context(mask,job['probability'])
-            candidate,method = cheap(crop,mask,protected,job['wrapped_aside'])
+            candidate,method = cheap(crop,mask,protected,job['wrapped_aside'] or job['mask_note'])
+            if (entry['mask_evidence'].get('polarity') == 'light_ink' and name.startswith(source_support.POLICY)
+                    and backend is not None and backend.config.get('backend') == 'auto'):
+                screened = source_support.screened_print(crop, job['own'], protected)
+                if screened is not None:
+                    candidate, mask, method = screened
+                    inference, context = mask, None
             if name=='white_print_across_motion' and (backend is None or backend.config.get('backend')=='auto'):
                 # Reconstruct through the full glyph, then commit around the
                 # surviving speed line so its original white pixels stay sharp.
@@ -1793,7 +1829,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
                     method = 'dominant_surface_fill'
             # Several narrow letters can form a single broad mask after
             # closing. Preserve shading across the strokes with LaMa if available.
-            selected = None if method in ('local_painted_strokes','printed_menu_surface') else rec.region_backend(
+            selected = None if method in ('local_painted_strokes','printed_menu_surface','screened_print') else rec.region_backend(
                 backend, crop, inference, prefer_structure=bool(entry['mask_evidence'].get('shaded_strokes')))
             req=rec.request(source,row['binding'],job['bounds'],crop,inference,mask,protected,attempt=round_index,
                 model=rec.model_identity(selected.config) if selected else None)
@@ -1885,7 +1921,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             signals=assess(crop,candidate,mask,job['predicted'],protected)
             attempt['assessment']=signals;entry['attempts'].append(attempt)
             artifacts[prefix+'-cleanplate.png']=Image.fromarray(candidate)
-            priority={'measured_gradient_fill':0,'measured_uniform_fill':0,'dominant_surface_fill':0,'printed_menu_surface':0,'learned_lama':1,'learned_sdxl':1,'local_painted_strokes':1,'outlined_handwriting_fill':1,'classical_shiftmap':1,'classical_telea_unverified':2}[method]
+            priority={'measured_gradient_fill':0,'measured_uniform_fill':0,'dominant_surface_fill':0,'printed_menu_surface':0,'screened_print':0,'learned_lama':1,'learned_sdxl':1,'local_painted_strokes':1,'outlined_handwriting_fill':1,'classical_shiftmap':1,'classical_telea_unverified':2}[method]
             # Residual evidence precedes footprint cost. Do not optimize smoothness
             # or claim an aesthetic oracle; a valid learned result precedes cheap
             # classical output on equally complete masks.
@@ -2253,7 +2289,8 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             entry['layout'] = job['proof']
         plate[y:b,x:r][mask]=candidate[mask];erase[y:b,x:r]|=mask;layout[y:b,x:r]|=local_alpha
         if 'readability_floor' in style and not row.get('effect_style'):
-            layer,job['proof'] = contrast_on_plate(layer, job['proof'], plate[y:b,x:r])
+            layer,job['proof'] = contrast_on_plate(layer, job['proof'], plate[y:b,x:r],
+                                                    screened=method == 'screened_print')
             entry['layout'] = job['proof']
         new_text.alpha_composite(layer,dest=(x,y));alpha[y:b,x:r]|=local_alpha
         occupied=mask|local_alpha
@@ -2267,7 +2304,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
             best_effort={'warnings':['Bounded aggressive removal may damage local artwork; reconstructed pixels are speculative.']})
         artifacts[f'recovery-{i:03d}-text.png']=layer
         summary[{'learned_lama':'selected_learned','learned_sdxl':'selected_learned','classical_telea_unverified':'selected_classical','classical_shiftmap':'selected_classical','local_painted_strokes':'selected_classical',
-            'measured_gradient_fill':'selected_fill','printed_menu_surface':'selected_fill','outlined_handwriting_fill':'selected_fill','measured_uniform_fill':'selected_fill','dominant_surface_fill':'selected_fill'}[method]]+=1
+            'screened_print':'selected_classical','measured_gradient_fill':'selected_fill','printed_menu_surface':'selected_fill','outlined_handwriting_fill':'selected_fill','measured_uniform_fill':'selected_fill','dominant_surface_fill':'selected_fill'}[method]]+=1
     final_clean=Image.fromarray(plate);composite=Image.alpha_composite(final_clean.convert('RGBA'),new_text).convert('RGB')
     rec.require(np.array_equal(plate[initial_reserved],native_plate[initial_reserved]),'recovery overwrote committed cleanup')
     rec.require(np.array_equal(np.asarray(new_text)[initial_reserved],native_text[initial_reserved]),'recovery overwrote accepted English')
@@ -2276,7 +2313,7 @@ def recover(rgb,source,raw,rows,clean,text,erase,layout,font_data,coverage,style
     return rows,final_clean,new_text,composite,erase,layout,artifacts,summary
 
 
-def contrast_on_plate(layer, proof, plate):
+def contrast_on_plate(layer, proof, plate, *, screened=False):
     """Choose ordinary black or white dialogue ink from the background under its strokes."""
     style = proof.get('resolved_style', {})
     fill = style.get('fill')
@@ -2289,7 +2326,10 @@ def contrast_on_plate(layer, proof, plate):
     # A mixed panel already benefits from the opposite-color outline. Switch
     # only when most letter interiors would disappear against the cleanplate.
     tones = cv2.cvtColor(plate, cv2.COLOR_RGB2GRAY)[core].astype(np.int16)
-    if np.mean(np.abs(tones-fill[0]) < 90) < .7:
+    # On confirmed screentone paper the phone-size background is the
+    # average of the dots. Individual bright dots can hide a dark field.
+    dark_screen = screened and fill[0] == 0 and tones.mean() <= 105
+    if not dark_screen and np.mean(np.abs(tones-fill[0]) < 90) < .7:
         return layer, proof
     pixels = rgba.copy()
     pixels[:,:,:3] = 255 - pixels[:,:,:3]

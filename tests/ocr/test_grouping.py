@@ -18,6 +18,49 @@ def box(identifier, bounds, text="text", confidence=.99):
 
 
 class GroupingTests(unittest.TestCase):
+    def test_heavy_middle_row_needs_matching_light_print_on_both_sides(self):
+        from tralens.ocr.automatic_evidence import OriginalInkEvidence
+        from tralens.ocr.grouping import aligned_dialogue_rows
+
+        paper = np.zeros((110, 180, 3), np.uint8)
+        lines = []
+        for i, (count, width) in enumerate(((2, 6), (6, 10), (7, 6))):
+            y, x = 10 + i * 26, 90 - count * 10
+            for j in range(count):
+                left = x + 10 + j * 20 - width // 2
+                paper[y+2:y+18, left:left+width] = 255
+            lines.append(box(i, (x, y, 180-x, y+20), '手' * count))
+        evidence = OriginalInkEvidence(paper)
+        self.assertNotIn(1, evidence.reverse_lettering(lines[:2])[1])
+        self.assertEqual(set(evidence.reverse_lettering(lines)[1]), {0, 1, 2})
+        self.assertTrue(aligned_dialogue_rows(lines, paper, reverse=True))
+        self.assertFalse(aligned_dialogue_rows(lines, paper))
+        paper[58:60] = 255
+        self.assertFalse(aligned_dialogue_rows(lines, paper, reverse=True))
+        self.assertNotIn(1, OriginalInkEvidence(paper).reverse_lettering(lines)[1])
+
+    def test_continuation_comma_requires_one_uninterrupted_balloon(self):
+        from tralens.ocr.automatic_units import join_horizontal_continuations
+        from tralens.ocr.types import Text_Group
+
+        paper = np.full((140, 180, 3), 255, np.uint8)
+        lines = [box(i, (24, y, 154, y+20), word) for i, (y, word) in
+                 enumerate(((10, '我决定'), (34, '离开这里，'), (60, '一起去'), (84, '旅行。')))]
+        groups = [Text_Group(part, direction='horizontal') for part in (lines[:2], lines[2:])]
+        owners = {i: (1, .99) for i in range(4)}
+        def join():
+            return join_horizontal_continuations(groups, paper, [], owners,
+                {i: (None, None, i) for i in range(4)}, set(), {})
+        self.assertEqual(join()[0].group, lines)
+        lines[1].text = '离开这里。'
+        self.assertEqual(join(), groups)
+        lines[1].text = '离开这里，'
+        owners.pop(0)
+        self.assertEqual(join(), groups)
+        owners[0] = (1, .99)
+        paper[57] = 0
+        self.assertEqual(join(), groups)
+
     def test_slanted_handwritten_columns_compare_pitch_along_the_baseline(self):
         from types import SimpleNamespace
         import numpy as np

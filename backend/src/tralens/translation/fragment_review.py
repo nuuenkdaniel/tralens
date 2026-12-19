@@ -172,7 +172,9 @@ def accepted(groups, response):
         if (
             len(phrase) > 4 + 2 * sum(map(len, readings))
             or re.fullmatch(r"(.{2,})\1+", phrase)
-            or any(len(s) > 1 and s == phrase for s in readings)
+            # An uncertain group can already contain several OCR rows. A
+            # substring of one row alone cannot account for its neighbors.
+            or any(len(s) > 1 and phrase in s for s in readings)
         ):
             continue
         # Every chosen box must touch the group even when the model reordered the labels.

@@ -10,6 +10,39 @@ from .font_fixture import synthetic_font
 
 
 class RemovalFirst(unittest.TestCase):
+    def test_interrupted_effect_places_label_on_actual_strokes_without_crossing_other_text(self):
+        mask = np.zeros((54,280),bool)
+        mask[3:-3,7:87] = mask[3:-3,191:273] = True
+        blocked = np.zeros_like(mask)
+        blocked[:,:87] = True
+        args = (mask,blocked,(105,13),(68,28))
+        x,y = replacement.interrupted_label(*args)
+        self.assertGreaterEqual(x,191)
+        self.assertFalse(blocked[y:y+28,x:x+68].any())
+        blocked[:,196:] = True
+        self.assertIsNone(replacement.interrupted_label(*args))
+        blocked[:] = False
+        mask[1:5,:] = True
+        self.assertIsNone(replacement.interrupted_label(*args))
+
+    def test_duplicate_fragment_requires_both_an_overlapping_box_and_matching_reading(self):
+        from tralens.rendering.automatic import duplicate_readings
+        def detection(i, x, y, w, h, word):
+            return dict(source_id=i,selected_text=word,
+                        polygon=[[x,y],[x+w,y],[x+w,y+h],[x,y+h]])
+        line = detection(1,30,40,92,25,'책을 읽다')
+        small = detection(2,47,59,10,10,'3')
+        separate = detection(3,44,87,10,10,'을')
+        geom = aggressive.Geometry([line,small,separate], (180,120))
+        record = dict(unit=dict(member_ids=[2]), status='abstained',
+                      luna_decision=dict(category='duplicate', source='을'))
+        duplicates = duplicate_readings([record])
+        self.assertEqual(geom.contained_duplicates([1],duplicates),{('int',2)})
+        self.assertFalse(geom.contained_duplicates([1],{3:'을',2:'옷'}))
+        self.assertFalse(duplicate_readings([{**record,'status':'preview'}]))
+        self.assertFalse(duplicate_readings([{**record,'luna_review_error':'failed'}]))
+        self.assertFalse(duplicate_readings([{**record,'luna_decision':dict(category='already_english',source='3')}]))
+
     def test_compact_label_preserves_crossing_strokes_and_prior_edits(self):
         crop = np.full((100,145,3),185,np.uint8)
         own = np.zeros(crop.shape[:2],bool)
@@ -49,6 +82,11 @@ class RemovalFirst(unittest.TestCase):
         bounds,_,guard=geom.local([0,1,2],np.zeros((220,410),bool),source_priority=True)
         x,y,_,_=bounds
         self.assertTrue(guard[100-y,236-x])
+        self.assertFalse(guard[100-y,204-x])
+        wide = aggressive.Geometry([row(0,(17,75,321,116),'ばーん'),raw[-1]],image.size,np.asarray(image))
+        bounds,_,guard = wide.local([0],np.zeros((220,410),bool),margin=80,source_priority=True)
+        x,y,_,_ = bounds
+        self.assertTrue(guard[95-y,278-x])
         self.assertFalse(guard[100-y,204-x])
         # The paragraph can stop in one spatial grid cell while the inset's
         # text is in the next. Its left outline still crosses the paragraph.

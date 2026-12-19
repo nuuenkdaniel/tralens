@@ -175,6 +175,62 @@ class LunaTests(unittest.TestCase):
             result = discovery.propose(self.f.image,[],luna.MODEL,30,unread=rows)
         self.assertEqual([(r['empty_id'],r['source']) for r in result],[(2,'グイ')])
 
+    def test_mask_suggestions_share_the_page_scan_and_require_a_reading(self):
+        import numpy as np
+        from tralens.translation import discovery
+        probability = np.zeros((130, 180), np.uint8)
+        for x in (66, 74, 82):
+            probability[30:47, x:x+4] = 255
+            probability[77:94, x:x+4] = 255
+
+        def infer(tmp, model, prompt, paths, schema, timeout):
+            self.assertEqual(len(paths), 3)
+            ids = schema['properties']['reread']['items']['properties']['id']['enum']
+            self.assertEqual(len(ids), 2)
+            self.assertTrue(set(ids).isdisjoint(b.box_id for b in self.f.boxes))
+            return {'regions': [], 'reread': [dict(id=ids[0], source='メモ'), dict(id=ids[1], source='→')]}
+
+        with patch.object(discovery.frontier, 'infer', side_effect=infer) as call:
+            report = discovery.extend(self.f.engine, self.f.image, (180,130), luna.MODEL, 30,
+                                      mask_for_reading=lambda: probability)
+        call.assert_called_once()
+        self.assertEqual(report['skipped'], [[1, 'no_japanese_reading']])
+        self.assertEqual(len(report['added_ids']), 1)
+        *kept, note = self.f.engine.raw_detections[0]
+        self.assertEqual(kept, self.f.boxes)
+        self.assertEqual(note.bbox, (66,30,85,46))
+        self.assertEqual(note.selected_text, 'メモ')
+        self.assertTrue(note.ocr_metadata['frontier_discovery']['proposal']['mask_crop'])
+
+    def test_mask_candidates_respect_existing_ink_scale_and_confidence(self):
+        from types import SimpleNamespace
+        import numpy as np
+        from tralens.translation.discovery import uncovered_notes
+        signal = np.zeros((100,1024), np.uint8)
+        for x in (20,28,36):
+            signal[30:50, x:x+4] = 255
+        signal[15:43, 100:125] = 255  # A single solid shape
+        signal[60:] = signal[:40] // 2
+        mark = SimpleNamespace(bbox=(34,39,38,44), selected_text='→')
+        self.assertEqual(uncovered_notes(signal, [mark]), [(20,30,39,49)])
+        self.assertEqual(uncovered_notes(np.repeat(np.repeat(signal, 2, 0), 2, 1), []), [(40,60,79,99)])
+        mark.selected_text = '字'
+        self.assertEqual(uncovered_notes(signal, [mark]), [])
+        mark.selected_text, mark.bbox = '', (14,27,38,50)
+        self.assertEqual(uncovered_notes(signal, [mark]), [])
+
+    def test_missing_mask_keeps_normal_discovery_and_repeats_do_not_read_it(self):
+        from tralens.translation import discovery
+        with patch.object(discovery,'propose',return_value=[]) as scan:
+            def missing():
+                raise OSError('no mask')
+            for mask in (missing, lambda: None):
+                discovery.extend(self.f.engine, self.f.image, (180,130), luna.MODEL, 30, mask_for_reading=mask)
+                self.assertNotIn('unread', scan.call_args.kwargs)
+            discovery.extend(self.f.engine, self.f.image, (180,130), luna.MODEL, 30,
+                             repeated=['あ'], mask_for_reading=lambda: self.fail('rechecked mask'))
+            self.assertEqual(scan.call_count, 3)
+
     def test_blank_outline_can_be_read_without_duplicate_membership(self):
         from PIL import Image
         from tralens.ocr.types import Text_Box
@@ -249,6 +305,41 @@ class LunaTests(unittest.TestCase):
             report = discovery.extend(engine,self.f.image,(1000,1000),luna.MODEL,30)
         self.assertEqual(len(report['added_ids']),4)
         self.assertEqual(report['skipped'],[[4,'already_covered'],[5,'already_covered']])
+
+    def test_a_wide_effect_can_overlap_the_edge_of_a_distinct_phrase(self):
+        from types import SimpleNamespace
+        from tralens.translation import discovery
+        for text, expected in [('まさか', 2), ('どーん', 1), ('どー', 1), ('あ', 1)]:
+            engine = SimpleNamespace(raw_detections=[[]])
+            proposals = [dict(source='どーん', box=[50,50,730,220]),
+                         dict(source=text, box=[510,200,705,260])]
+            with patch.object(discovery,'propose',return_value=proposals), patch('tralens.ocr.automatic_units.propose_page_from_boxes'):
+                report = discovery.extend(engine,self.f.image,(1000,1000),luna.MODEL,30)
+            self.assertEqual(len(report['added_ids']),expected)
+
+    def test_only_a_whole_kana_reread_can_replace_an_incomplete_outline(self):
+        from types import SimpleNamespace
+        from tralens.ocr.types import Text_Box
+        from tralens.translation import discovery
+        for answer in ('H', 'ド', 'ドンッ'):
+            mark = Text_Box(8,.61,[[12,12],[52,12],[52,51],[12,51]],'H')
+            mark.ocr_metadata['outlined_candidate'] = [10,10,111,50]
+            engine = SimpleNamespace(raw_detections=[[mark]])
+            with patch.object(discovery.frontier,'infer',return_value={
+                    'regions':[], 'reread':[dict(id=8,source=answer)]}) as infer, \
+                    patch('tralens.ocr.automatic_units.propose_page_from_boxes'):
+                from PIL import Image
+                with Image.open(self.f.image) as img:
+                    report = discovery.extend(engine,self.f.image,img.size,luna.MODEL,30)
+            infer.assert_called_once()
+            result, = engine.raw_detections[0]
+            if answer == 'ドンッ':
+                self.assertEqual(result.text,answer)
+                self.assertEqual(report['recovered_ids'],[8])
+                self.assertEqual(result.ocr_metadata['outlined_run']['polygon'],mark.poly.tolist())
+                self.assertEqual(result.bbox[2],111)
+            else:
+                self.assertIs(result,mark)
 
     def test_second_scan_for_repeated_ink_reserves_the_translation_call(self):
         def scan(*args, **kwargs):
