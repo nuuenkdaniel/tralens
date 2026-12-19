@@ -242,6 +242,8 @@ The image includes DejaVu Sans and Comic Neue. It uses the pinned PaddleOCR dete
 
 Set `TRALENS_OCR_CPU_THREADS=8` in the Compose `.env` to run Paddle page OCR with eight threads. Apply the change with `./reader-up.sh`. The default is one thread. On an Intel Core i7-13700K, a six-page Japanese chapter averaged 117.3 seconds of OCR with four threads and 110.2 seconds with eight. Total chapter time with TranslateGemma 27B and Auto inpainting fell from 206.3 to 199.8 seconds. All 87 detected strings and polygons matched, and all six translated images were byte-identical across two runs per setting.
 
+With Auto and Replace Always, the reader reviews repairs and lettering before saving each new page. It scores alternatives on CPU by default (`TRALENS_VISUAL_QUALITY=1`). Set `TRALENS_VISUAL_QUALITY=0` to disable review or `cuda` to score on GPU with CPU fallback. This setting leaves GPU inpainting and OCR independent of scoring.
+
 If you configure LaMa, its model JSON accepts an optional `"threads": 4` setting for CPU inference. The default is 2 and the supported range is 1–4. This also applies when Auto selects LaMa.
 
 To run LaMa on an NVIDIA GPU, set `"device": "cuda"` in the JSON passed to `--reconstruction-config`. Point its `python` field at a separate Python environment containing NumPy, Pillow, and `onnxruntime-gpu==1.23.2`. The worker needs access to the GPU and compatible CUDA 12 and cuDNN 9 libraries. In Docker, those paths and libraries must be available inside the reader container and the reader service needs GPU access. The default device is CPU. The first CUDA repair can take longer while the driver builds its cache. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)

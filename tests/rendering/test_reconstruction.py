@@ -1,5 +1,6 @@
 """Portable contract, routing and failure tests. No weights/runtime/network needed."""
 from copy import deepcopy
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,6 @@ from . import test_automatic as fixtures
 
 class Contracts(unittest.TestCase):
     def test_sdxl_worker_cache_rechecks_replaced_same_size_weights(self):
-        import os
         from pathlib import Path
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as directory:
@@ -341,6 +341,28 @@ class Integrated(unittest.TestCase):
                 self.assertGreaterEqual(row['layout']['size'],14)
         self.assertEqual(report['pixel_audit']['outside_cleanup_changed_pixels'],0)
         self.assertEqual(len(report['transcript']),2)
+
+    def test_reader_auto_reviews_on_cpu_by_default_and_respects_overrides(self):
+        from tralens.rendering import visual_quality
+
+        for setting, use_cuda in ((None, False), ('', False), ('1', False), ('0', None), ('cuda', True)):
+            with self.subTest(setting=setting), patch.dict(os.environ):
+                if setting is None:
+                    os.environ.pop('TRALENS_VISUAL_QUALITY', None)
+                else:
+                    os.environ['TRALENS_VISUAL_QUALITY'] = setting
+                with patch.object(visual_quality, 'Scorer', return_value=visual_quality.Scorer()) as scorer:
+                    report = self.run_case(f'review-{setting}', reconstruction_policy='auto',
+                                           visibility_policy='always-show', enforce_min_size=True)
+                if use_cuda is None:
+                    scorer.assert_not_called()
+                    self.assertNotIn('visual_quality', report)
+                else:
+                    scorer.assert_called_once_with(use_cuda)
+                    self.assertIn('visual_quality', report)
+        manual = self.run_case('manual', reconstruction_policy='classical',
+                               visibility_policy='always-show', enforce_min_size=True)
+        self.assertNotIn('visual_quality', manual)
 
     def test_auto_without_configured_models_matches_classical(self):
         classical = self.run_case('manual-classical')

@@ -1358,7 +1358,7 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
             display_artifacts, display_repairs = {}, []
             if reconstruction_policy == 'auto' and visibility_policy == 'always-show' and confidence_settings is None:
                 if enforce_min_size:
-                    visual_review = os.environ.get('TRALENS_VISUAL_QUALITY')
+                    visual_review = os.environ.get('TRALENS_VISUAL_QUALITY') or '1'
                 from . import display_strokes
                 clean, text, display_repairs = display_strokes.finish(rgb, clean, text, layout_union, erase_union,
                     raw, report['units'], source, backend, display_artifacts, faces.resolve, style)
