@@ -244,6 +244,17 @@ Set `TRALENS_OCR_CPU_THREADS=8` in the Compose `.env` to run Paddle page OCR wit
 
 With Auto and Replace Always, the reader reviews repairs and lettering before saving each new page. It scores alternatives on CPU by default (`TRALENS_VISUAL_QUALITY=1`). Set `TRALENS_VISUAL_QUALITY=0` to disable review or `cuda` to score on GPU with CPU fallback. This setting leaves GPU inpainting and OCR independent of scoring.
 
+### Optional background review
+
+On a GPU reader with CUDA OCR, GPU LaMa and visual scoring enabled, the owner can open **Settings → Background review**. It starts off. Only new owner imports with **Auto** and **Replace it anyway** qualify. Pages are ready to read before background review. New translation jobs take priority.
+
+- **Local GPU** hides patches of artwork, reconstructs them, and compares the results with the original pixels. It learns which repair to use. It can also apply a lettering model that previously passed validation using Astra votes. The translator and LaMa weights stay unchanged.
+- **GPU + GPT-6.3 Astra** also sends previews and comparison crops from eligible ChatGPT imports to OpenAI. Two high-confidence votes in opposite presentation orders must agree. Local translations stay on the local review path. Set `TRALENS_ASTRA_DAILY_PAGES` in Compose to limit this to 0–128 pages per UTC day (default 12, up to 24 calls). Zero disables remote review. When the budget runs out, local review continues.
+
+Learning uses examples from up to 1,024 recent pages. A new model must beat the built-in and active choices on held-out titles without measured regressions. Color and monochrome qualify separately. New evidence of harm disables the affected model. **Review history and controls** shows progress and lets you roll back a model or clear learning data. **Page actions → Undo background review** restores an individual page. Existing offline copies need a new download to include changed pages.
+
+The review queue holds at most 64 MiB of temporary evidence. If it fills up, the page keeps its first rendering. Repeated pages, reflowable documents and retries do not produce new training examples.
+
 If you configure LaMa, its model JSON accepts an optional `"threads": 4` setting for CPU inference. The default is 2 and the supported range is 1–4. This also applies when Auto selects LaMa.
 
 To run LaMa on an NVIDIA GPU, set `"device": "cuda"` in the JSON passed to `--reconstruction-config`. Point its `python` field at a separate Python environment containing NumPy, Pillow, and `onnxruntime-gpu==1.23.2`. The worker needs access to the GPU and compatible CUDA 12 and cuDNN 9 libraries. In Docker, those paths and libraries must be available inside the reader container and the reader service needs GPU access. The default device is CPU. The first CUDA repair can take longer while the driver builds its cache. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)

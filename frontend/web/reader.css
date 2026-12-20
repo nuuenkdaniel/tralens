@@ -648,6 +648,24 @@ dialog::backdrop { background: #04100d99; }
 .menu-list :is(button, a.btn):active { background: var(--soft); }
 .menu-list :is(button, a.btn).danger, .menu-list :is(button, a.btn).danger .icon { color: var(--danger); }
 
+.review-options { display: grid; gap: 8px; }
+.review-options button {
+  justify-content: space-between;
+  text-align: start;
+  border: 1px solid var(--line);
+  border-radius: var(--r-field);
+  padding: 12px 14px;
+  background: transparent;
+  color: var(--text);
+}
+.review-options button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; background: var(--soft); }
+.review-options small { display: block; margin-top: 3px; color: var(--muted); font-weight: 400; line-height: 1.45; }
+.review-history summary { min-height: var(--tap); align-content: center; font-weight: 600; cursor: pointer; }
+.review-history dl { display: flex; justify-content: space-around; padding: 10px 0; border-radius: var(--r-field); background: var(--nav); text-align: center; }
+.review-history dt { color: var(--muted); font-size: .8rem; }
+.review-history dd { font-size: 1.125rem; font-weight: 650; }
+.review-history :is(p, button) { margin-top: 10px; }
+
 #notice:not(:empty), .dialog-notice:not(:empty) {
   position: fixed;
   z-index: 8;
