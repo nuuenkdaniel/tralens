@@ -1616,4 +1616,14 @@ def run_automatic(*, preview, image, fonts, output, font_id=None, min_size=16, m
     # complete earlier artifacts, never a half-written manifest/image.
     for name, value in blobs.items():
         atomic_bytes(output/name,value)
+    if os.environ.get('TRALENS_CAPTURE_REVIEW') == '1' and report.get('visual_quality') and 'reading_image' not in report:
+        # The reader consumes and removes this private sidecar. It isn't part
+        # of the published render, and cannot fail a completed translation.
+        try:
+            from ..learning.capture import FILE, capture
+            evidence = capture(clean, native_text, composite, report['units'], recovery_artifacts, display_mask,
+                               raw, blobs['composite.png'], erase=erase_union, fonts=faces.fonts)
+            atomic_bytes(output.parent / FILE, evidence)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, cv2.error):
+            pass
     return report

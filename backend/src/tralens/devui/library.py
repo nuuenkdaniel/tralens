@@ -22,6 +22,7 @@ import zipfile
 from PIL import Image
 from .server import RequestError, checkpoint, options
 from .import_pages import MAX_PAGES, expand, require_space, working_page
+from ..learning import schedule, store
 
 
 def label(value):
@@ -182,6 +183,7 @@ class Library:
             db.execute(
                 "UPDATE pages SET status='failed',error='Translation was interrupted. Try again.' WHERE status='running'"
             )
+            store.setup(db)
         if "reading" not in columns:
             self.restore_reading()
         self.thread = threading.Thread(
@@ -244,16 +246,61 @@ class Library:
                                 detection_seconds=book["detection_seconds"] if inherited else None)
                 book["chapters"].append(chap)
             queue = {}
+            reviewed = {r[0] for r in db.execute("SELECT page FROM visual_reviews WHERE undo IS NOT NULL")} if account == "owner" else set()
             for r in db.execute(
                 "SELECT id,chapter,name,width,height,status,error,reading_width,document IS NOT NULL AS reflow,reading IS NOT NULL AND reading != '[]' AS has_text,updated,final IS NOT NULL AS ready FROM pages WHERE chapter IN (SELECT chapters.id FROM chapters JOIN books ON chapters.book=books.id WHERE account=?) ORDER BY rowid", (account,)
             ):
                 chapters[r["chapter"]]["pages"].append(dict(r))
+                if r["id"] in reviewed:
+                    chapters[r["chapter"]]["pages"][-1]["reviewed"] = True
                 if r["status"] in ("queued", "running", "waiting"):
                     queue.setdefault(r["chapter"], None)
             used = db.execute(
                 "SELECT coalesce(sum(length(source)+coalesce(length(final),0)+coalesce(length(document),0)),0) FROM pages JOIN chapters ON pages.chapter=chapters.id JOIN books ON chapters.book=books.id WHERE books.account=?", (account,)
             ).fetchone()[0]
         return dict(books=list(books.values()), bytes=used, queue=list(queue))
+
+    def learning_mode(self, *, include_empty=True):
+        with self.db() as db:
+            # Keep the history and erase controls accessible after moving the
+            # database from a GPU host to a CPU-only installation.
+            row = db.execute("""SELECT mode FROM learning_settings WHERE ? OR mode!='off'
+                                OR active!='{}' OR previous IS NOT NULL
+                                OR EXISTS(SELECT 1 FROM visual_reviews)""", (include_empty,)).fetchone()
+            return row[0] if row else None
+
+    def learning(self, body=None, *, connected=False):
+        with self.db() as db:
+            if body is not None:
+                if not isinstance(body, dict):
+                    raise RequestError("Expected review settings.")
+                if body.get("action") == "undo" and isinstance(body.get("page"), str):
+                    self._undo_review(db, body["page"])
+                else:
+                    store.configure(db, body.get("action"), self.app.config, connected)
+                db.commit()
+                self.wake.set()
+            return store.status(db)
+
+    def _undo_review(self, db, page):
+        from ..learning.worker import revert
+        row = db.execute("""SELECT v.undo,p.final,p.job FROM visual_reviews v JOIN pages p ON v.page=p.id
+                            JOIN chapters c ON c.id=p.chapter JOIN books b ON b.id=c.book
+                            WHERE v.page=? AND v.undo IS NOT NULL AND p.job=v.job AND p.status='ready'
+                            AND b.account='owner'""", (page,)).fetchone()
+        if not row:
+            raise RequestError("The previous version is unavailable.", 409)
+        restored = revert(row["final"], row["undo"])
+        db.execute("BEGIN IMMEDIATE")
+        growth = max(0, len(restored)-len(row["final"]))
+        self.check_capacity(db, growth)
+        require_space(self.path, growth)
+        if not db.execute("""UPDATE pages SET final=?,updated=updated+1
+                             WHERE id=? AND status='ready' AND job=? AND final=?""",
+                          (restored, page, row["job"], row["final"])).rowcount:
+            raise RequestError("The page changed during review.", 409)
+        # Withdraw that review's votes as well as its edits.
+        db.execute("DELETE FROM visual_reviews WHERE page=?", (page,))
 
     def translation_info(self, book, account):
         chapters = {}
@@ -383,6 +430,7 @@ class Library:
                 ((i, chapter, name, mime, path.read_bytes(), w, h, settings)
                  for i, name, mime, path, w, h in pages),
             )
+            store.enroll(db, chapter, account, settings, self.app.config)
             self.check_capacity(db, 0)
         self.wake.set()
         return dict(book=book, chapter=chapter)
@@ -611,7 +659,9 @@ class Library:
                 else:
                     db.execute("UPDATE pages SET status='queued',error=NULL WHERE status='waiting'")
                 row = db.execute(
-                    "SELECT id,chapter,source,mime,options FROM pages WHERE status='queued' ORDER BY rowid LIMIT 1"
+                    "SELECT id,chapter,source,mime,options,EXISTS(SELECT 1 FROM visual_reviews v "
+                    "WHERE v.page=pages.id AND v.state='enrolled') AS review "
+                    "FROM pages WHERE status='queued' ORDER BY rowid LIMIT 1"
                 ).fetchone()
                 if row:
                     db.execute(
@@ -619,6 +669,7 @@ class Library:
                     )
             if not row:
                 session.close()
+                schedule.run_idle(self)
                 self.wake.wait(2)
                 self.wake.clear()
                 continue
@@ -626,13 +677,14 @@ class Library:
                 source = working_page(row["source"], row["mime"])
                 settings = json.loads(row["options"])
                 settings["source_language"] = self.resolve_language(row["chapter"])
+                worker = {"capture_review": True} if row["review"] else {}
                 # Local translators may need the full GPU once page OCR finishes.
                 if (self.app.config.isolated_workers and self.app.config.device.startswith('gpu:')
                         and settings.get('translation_model', 'local') != 'local'):
-                    job = self.app.start(source, settings, paddle_fd=session.open(row["chapter"]))
+                    job = self.app.start(source, settings, paddle_fd=session.open(row["chapter"]), **worker)
                 else:
                     session.close()
-                    job = self.app.start(source, settings)
+                    job = self.app.start(source, settings, **worker)
             except RequestError as exc:
                 session.close()
                 if exc.status == 507:
@@ -695,6 +747,8 @@ class Library:
                 if settings.get("translation_model", "local") == "local":
                     recorded["local_model"] = self.app.config.model
                 self.finish(row["id"], final, None, reading, width, document, recorded)
+                if row["review"]:
+                    self._queue_review(row["id"], job, record["directory"])
             except Exception as exc:
                 session.close()
                 message = str(exc)
@@ -702,6 +756,23 @@ class Library:
                 if fence.exists() and (settings.get('translation_model', 'local') == 'local' or settings['quality_reread']):
                     message = "The local translator stopped responding. Check the previous request on the model server before retrying."
                 self.finish(row["id"], None, message)
+
+    def _queue_review(self, page, job, directory):
+        # Keep optional storage outside the page's publication transaction.
+        try:
+            evidence = schedule.read_plan(directory)
+            with self.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if evidence:
+                    try:
+                        require_space(self.path, len(evidence))
+                        self.check_capacity(db, len(evidence))
+                    except RequestError:
+                        # Record the skipped review without failing or retrying a ready page.
+                        evidence = None
+                store.queue(db, page, job, evidence)
+        except (OSError, sqlite3.Error, RequestError):
+            print("Skipped optional review evidence.", file=sys.stderr)
 
     def finish(self, page, final, error, reading=None, width=None, document=None, recorded=None):
         with self.db() as db:

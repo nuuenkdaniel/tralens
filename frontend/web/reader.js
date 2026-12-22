@@ -247,9 +247,10 @@ function settings() {
   };
 }
 function privacy() {
-  return translationModel() === "local"
-    ? "Pages stay on your server. Text is sent to your configured Ollama service."
-    : "Page images and detected text are sent to OpenAI through the account connected to your server.";
+  if (translationModel() === "local") return "Pages stay on your server. Text is sent to your configured Ollama service.";
+  if (config.learning_mode === "astra" && settings().reconstruction_policy === "auto")
+    return "OpenAI receives pages and detected text for translation, plus previews and comparison crops for Astra review.";
+  return "Page images and detected text are sent to OpenAI through the account connected to your server.";
 }
 function header(back, title = "", actions = "") {
   const lead = (back
@@ -478,6 +479,46 @@ function field([key, label, choices], selected = prefs[key]) {
     ).join('') + '</select></label>';
 }
 
+const reviewModes = { off: "Off", local: "Local GPU", astra: "GPU + GPT-6.3 Astra" };
+
+function reviewSettings(state) {
+  const option = (key, text) =>
+    '<button type="button" data-action="review-' + key + '" aria-pressed="' + (key === state.mode) +
+    '"><span>' + reviewModes[key] + '<small>' + text + '</small></span>' + (key === state.mode ? icon("check") : "") + '</button>';
+  const remote = config.learning_available && config.chatgpt_connected && state.budget > 0;
+  const active = state.active.map(name => name.replace(/^mono /, "monochrome "));
+  const metric = (number, label) => '<div><dt>' + label + '</dt><dd>' + number.toLocaleString() + '</dd></div>';
+  const checks = [];
+  for (const kind of ["repair", "lettering"]) {
+    for (const style of ["mono", "color"]) {
+      const test = state.training[kind]?.styles?.[style]?.stock;
+      if (!test?.pages) continue;
+      const name = (style === "mono" ? "Monochrome " : "Color ") + kind;
+      checks.push('<p class="hint">' + name + ' · ' + test.wins + ' better · ' + test.regressions + ' worse</p>');
+    }
+  }
+  modal("Background review",
+    '<p>' + (config.learning_available ? "Learn from new imports with Auto and Replace it anyway when the queue is idle." :
+          "Background review is paused. This server needs GPU OCR, GPU LaMa and visual scoring.") + '</p>' +
+    '<div class="review-options">' + option("off", "Use the built-in evaluator only.") +
+    (config.learning_available ? option("local", "Learn from artwork on your server.") : "") +
+    (remote ? option("astra", "Also send GPT pages and close-ups to OpenAI. Local imports stay local.") : "") + '</div>' +
+    (!remote && config.learning_available ? '<p class="hint">Astra needs a ChatGPT connection and a review budget.</p>' : "") +
+    '<details class="review-history"><summary>Review history and controls</summary>' +
+    '<dl>' + metric(state.improved, "Updated") + metric(state.pending, "Pending") + metric(state.examples, "Examples") + '</dl>' +
+    '<p class="hint">' + (active.length ? 'Learned models for ' + esc(active.join(" and ")) + '.' :
+        "Using the built-in evaluator until a model passes validation.") +
+    (state.improved ? ' Undo individual edits in Page actions.' : '') + '</p>' +
+    (remote ? '<p class="hint">' + state.calls + ' of ' + state.budget + ' Astra calls today. Each page uses up to two.</p>' : '') +
+    (state.incomplete ? '<p class="hint">Incomplete Astra reviews · ' + state.incomplete + '. Those pages kept their first translation.</p>' : '') +
+    (checks.length ? '<details><summary>Latest validation</summary><p class="hint">Candidate edits compared with the built-in evaluator on titles held out of training.</p>' +
+      checks.join("") + '</details>' : '') +
+    (state.training.retired?.length ? '<p class="hint">Latest checks disabled ' + esc(state.training.retired.join(" and ")) + '.</p>' : '') +
+    (state.skipped || state.failed ? '<p class="hint">' + state.skipped + ' skipped · ' + state.failed + ' failed</p>' : '') +
+    (state.rollback ? btn("review-rollback", "Restore previous model") : '') +
+    (state.pages || state.active.length ? btn("review-forget", "Clear learning data", "danger") : '') + '</details>');
+}
+
 function preferences() {
   const translators = [
     ["local", "Local · " + config.model],
@@ -514,6 +555,7 @@ function preferences() {
       (prefs.protection === "protect"
         ? '<p class="hint">Keep the artwork uses classical cleanup. Your model choice applies when replacing all text.</p>'
         : "") +
+      (config.learning_mode && !offlineMode ? rowAction("review-settings", "Background review · " + reviewModes[config.learning_mode], "regions") : "") +
       (config.chatgpt_connected ? rowAction("disconnect-chatgpt", "Disconnect ChatGPT", "ban", "danger") : "")) +
     section("Reading",
       readingFields.map(setting => field(setting)).join("") +
@@ -1322,6 +1364,7 @@ function menu(kind) {
             '" download="translated.png">' + icon("download") + 'Download translation</a>'
           : "") +
         transcripts +
+        (page.reviewed && !offlineMode ? btn("review-undo", "Undo background review", "", "retry") : "") +
         (["queued", "running", "waiting"].includes(page.status) ? btn("skip-page", "Skip translation", "", "ban") : btn("retry-page", "Translate again", "", "retry")) +
         btn("fullscreen", fullscreenLabel(), "", "expand") +
         "</div>",
@@ -1350,6 +1393,22 @@ async function openReading(pageId, point) {
   if (index >= 0) sheet.querySelectorAll(".reading-text li")[index].scrollIntoView({block:"center"});
 }
 async function act(action, pageId) {
+  if (action === "review-settings") return reviewSettings(await api("learning"));
+  if (action.startsWith("review-")) {
+    const choice = action.slice(7);
+    if (choice === "astra" && config.learning_mode !== choice &&
+        !window.confirm("Allow GPT-6.3 Astra to review new GPT imports? OpenAI will receive page previews and comparison crops. Each review uses up to two ChatGPT calls.")) return;
+    if (choice === "forget" && !window.confirm("Turn off background review and erase the learned models and examples? Existing page edits will remain reversible.")) return;
+    if (choice === "undo" && !window.confirm("Restore this page to the translation before background review?")) return;
+    const result = await api("learning", {action: choice, page: choice === "undo" ? current().page.id : undefined});
+    config.learning_mode = result.mode;
+    closeSheet();
+    if (choice === "undo") await refresh(true);
+    else render();
+    toast(choice === "undo" ? "Previous page restored." : choice === "rollback" ? "Previous model restored." :
+      "Background review · " + reviewModes[result.mode]);
+    return;
+  }
   if (action === "reconnect") return offlineMode ? reconnect() : init();
   if (action === "work-offline") {
     await enterOffline();
@@ -1465,6 +1524,7 @@ async function act(action, pageId) {
   if (action === "disconnect-chatgpt") {
     if (!window.confirm("Disconnect the ChatGPT account from this server? Queued ChatGPT translations may fail and can be retried with Local.")) return;
     await api("chatgpt/disconnect", {});
+    if (config.learning_mode === "astra") config.learning_mode = config.learning_available ? "local" : "off";
     config.chatgpt_connected = false;
     config.chatgpt_models = null;
     prefs.translator = null;

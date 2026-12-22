@@ -114,6 +114,9 @@ def run(config,job,cancel):
     entry='import runpy,sys,pathlib; runpy.run_path(sys.argv[1])["main"](pathlib.Path(sys.argv[2]))'
     if config.reader_mode and config.sdxl_config:
         env["TRALENS_SDXL_VERIFICATION_CACHE"] = str(config.root / ".sdxl-verification.json")
+    env.pop("TRALENS_CAPTURE_REVIEW", None)
+    if config.reader_mode and job.get("capture_review"):
+        env["TRALENS_CAPTURE_REVIEW"] = "1"
     descriptors = ()
     if 'paddle_fd' in job:
         from ..ocr.chapter_session import FD

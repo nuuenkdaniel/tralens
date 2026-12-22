@@ -57,6 +57,20 @@ class AccountTests(unittest.TestCase):
         config = json.loads(self.call("/api/config", cookie=cookie)[2])
         return cookie, config["token"]
 
+    def test_background_review_is_owner_only_and_requires_csrf(self):
+        member, token = self.register("new.reader")
+        self.assertNotIn("learning_mode", json.loads(self.call("/api/config", cookie=member)[2]))
+        self.assertEqual(self.call("/api/learning", cookie=member)[0], 404)
+        self.assertEqual(self.call("/api/learning", {"action": "local"}, member, token)[0], 404)
+        password = (self.root / "owner.key").read_text().strip()
+        _, cookie, _ = self.call("/api/auth/login", {"username": "owner", "password": password})
+        cookie = cookie.split(";")[0]
+        self.assertEqual(self.call("/api/learning", cookie=cookie)[0], 200)
+        self.assertEqual(self.call("/api/learning", {"action": "off"}, cookie, token)[0], 403)
+        owner_token = json.loads(self.call("/api/config", cookie=cookie)[2])["token"]
+        self.assertEqual(self.call("/api/learning", {"action": "off"}, cookie, owner_token)[0], 200)
+        self.assertEqual(self.call("/api/learning", {"action": "local"}, cookie, owner_token)[0], 409)
+
     def test_account_lifecycle_and_restart(self):
         cookie, token = self.register("Reader.One")
         data = {"username": "READER.ONE", "password": "a long test passphrase"}

@@ -14,6 +14,7 @@ from .accounts import Accounts
 from .library import Library
 from .multipart_upload import MAX_IMPORT_BYTES, read_import
 from .server import Handler, RequestError, STATIC, ThreadingHTTPServer
+from ..learning import store
 
 PROJECT = Path(__file__).resolve().parents[4]
 WEB = PROJECT / "frontend/web"
@@ -80,6 +81,10 @@ class ReaderHandler(Handler):
                               "reconstruction_available", "sdxl_available")}
                     return self.json(200, dict(config, frontier_provider="disabled", chatgpt_models=[]))
                 config['frontier_provider'] = self.server.frontier_provider
+                available = store.available(self.server.app.config)
+                mode = self.server.library.learning_mode(include_empty=available)
+                if mode:
+                    config.update(learning_mode=mode, learning_available=available)
                 if self.server.chatgpt:
                     config['chatgpt_connected'] = self.server.chatgpt.connected()
                 elif self.server.frontier_provider == 'disabled':
@@ -87,6 +92,8 @@ class ReaderHandler(Handler):
                 self.json(200, config)
             elif self.account != "owner" and not path.startswith("/api/library/") and path != "/api/library":
                 raise RequestError("Not found.", 404)
+            elif path == "/api/learning":
+                self.json(200, self.server.library.learning())
             elif path == "/api/chatgpt/models" and self.server.chatgpt:
                 self.json(200, self.server.chatgpt.available() or {"state": "disconnected"})
             elif path == "/api/chatgpt/status" and self.server.chatgpt:
@@ -173,7 +180,7 @@ class ReaderHandler(Handler):
             "/api/chatgpt/connect", "/api/chatgpt/disconnect",
             "/api/chatgpt/phone/start", "/api/chatgpt/phone/finish",
         ) and self.server.chatgpt
-        if not connecting and not path.startswith("/api/library/"):
+        if not connecting and not path.startswith("/api/library/") and path != "/api/learning":
             return super().do_POST()
         try:
             self.local_request()
@@ -200,6 +207,11 @@ class ReaderHandler(Handler):
             data = self.rfile.read(length)
             if len(data) != length:
                 raise RequestError("Incomplete upload.")
+            if path == "/api/learning":
+                if self.account != "owner":
+                    raise RequestError("Not found.", 404)
+                connected = self.server.chatgpt and self.server.chatgpt.connected()
+                return self.json(200, self.server.library.learning(json.loads(data), connected=connected))
             if connecting:
                 body = json.loads(data)
                 if path == "/api/chatgpt/phone/start" and isinstance(body, dict):
@@ -209,6 +221,9 @@ class ReaderHandler(Handler):
                 if body != {}:
                     raise RequestError("Unexpected sign-in parameters.")
                 if path == "/api/chatgpt/disconnect":
+                    if self.server.library.learning_mode() == "astra":
+                        mode = "local" if store.available(self.server.app.config) else "off"
+                        self.server.library.learning({"action": mode})
                     return self.json(200, self.server.chatgpt.disconnect())
                 if path != "/api/chatgpt/connect":
                     raise RequestError("Unexpected sign-in parameters.")

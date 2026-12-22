@@ -12,6 +12,12 @@ For imports and retries you start with a ChatGPT model, Tralens sends page image
 
 Disconnect in Tralens Settings to revoke the connection. You can also manage connections in ChatGPT Settings. Disconnecting removes the locally stored sign-in tokens after revocation succeeds. The local registration retains the account identifier and email for reconnecting. For full removal, disconnect first, then remove the ChatGPT account file from the stopped server's configuration directory. The operator manages copies in backups.
 
+## Optional background review
+
+Background review starts off. When the owner enables it, Tralens can review new eligible imports in the owner's library while the translation queue is idle. Local GPU review runs on the server. Choosing GPT-6.3 Astra also sends original and translated page previews and comparison crops from ChatGPT imports to OpenAI. This can happen after you close the reader. Other users' pages and local translation jobs are excluded from Astra review.
+
+The library database holds temporary region images and masks for pending reviews, numeric examples from up to 1,024 recent pages, page and title hashes, decisions, model weights and patches to undo edits. Turning review off cancels pending reviews. It cannot retract a request already sent. Clear learning data removes examples, decisions and learned models. Existing edits and their undo patches remain with the pages. Deleting a page removes its review data. Clear learning data to remove models learned from previously deleted pages.
+
 ## Retention
 
 Library entries remain until you delete them. Job diagnostics can contain copies of inputs and outputs and remain on disk after library deletion. The operator can remove those files and backups separately. See the self-hosting guide for storage paths. If you contact the project for support, share only files you intend to disclose.
